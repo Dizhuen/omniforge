@@ -30,6 +30,12 @@
       "summary": "Procedural directional signpost exported as GLB bundle with SHA-256 manifest",
       "inputs": ["height_m", "sign_count"],
       "output_socket": "export_bundle"
+    },
+    {
+      "id": "district_layout_v1",
+      "summary": "Modular city quarter with roads, sun light, Geometry Nodes scatter, and kitbashed assets",
+      "inputs": ["grid_cols", "grid_rows", "lot_spacing_m", "asset_library_blend"],
+      "output_socket": "collection"
     }
   ]
 }

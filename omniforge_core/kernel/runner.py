@@ -1,4 +1,6 @@
-"""DAG step runner with VM concurrency discipline (max_concurrent_heavy_workers=1) and Circuit Breaker."""
+"""DAG step runner with VM concurrency discipline (max_concurrent_heavy_workers=1),
+VLM visual critique loop (Circuit Breaker up to 3 attempts), and Approval Gate emission.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +15,13 @@ from ..qa.checks import (
     check_export_bundle,
     check_mesh_or_collection,
 )
+from ..qa.contact_sheet import build_contact_sheet
 from ..qa.render_inspect import RenderInspectResult, render_inspect
+from ..qa.vlm_critic import (
+    VLMCriticFn,
+    VLMCritiqueVerdict,
+    write_approval_gate,
+)
 from ..sandbox.job_manifest import JobEntry, classify_job, write_job_manifest
 from ..sandbox.worker import (
     DEFAULT_MAX_RSS_MIB,
@@ -38,8 +46,10 @@ class StepSpec:
     seed: int = 0
     render_inspect_mode: str | None = None
     render_engine: str = "BLENDER_WORKBENCH"
+    render_resolution: tuple[int, int] = (384, 384)
     estimated_scene_mib: float = 0.0
     required_table_keys: tuple[str, ...] = ()
+    task_goal: str = ""
 
 
 @dataclass
@@ -51,6 +61,7 @@ class StepExecutionReport:
     qa_result: QAResult | None = None
     merge_result: MergeResult | None = None
     inspect_result: RenderInspectResult | None = None
+    vlm_verdict: VLMCritiqueVerdict | None = None
     needs_user_intervention: bool = False
     error: str = ""
 
@@ -84,7 +95,7 @@ def _topological_sort(steps: list[StepSpec]) -> list[StepSpec]:
 
 
 class ForgeRunner:
-    """Executes a DAG of OmniForge cartridges with isolation, QA, and append-only merge."""
+    """Executes a DAG of OmniForge cartridges with isolation, QA, VLM loop, and append-only merge."""
 
     def __init__(
         self,
@@ -110,6 +121,9 @@ class ForgeRunner:
         bpy_mod=None,
         create_pre_snapshot: bool = False,
         on_repair: Callable[[StepSpec, int, str], dict[str, Any] | None] | None = None,
+        vlm_critic: VLMCriticFn | None = None,
+        stage_name: str = "stage_run",
+        emit_approval_gate: bool = True,
     ) -> list[StepExecutionReport]:
         """Execute steps in topological order, strictly 1 heavy worker at a time."""
         ordered = _topological_sort(steps)
@@ -133,6 +147,7 @@ class ForgeRunner:
 
         reports: list[StepExecutionReport] = []
         scene_metadata: dict[str, Any] = {"completed_steps": []}
+        all_inspect_images: list[Path] = []
 
         for step in ordered:
             contract = contracts[step.step_id]
@@ -142,11 +157,41 @@ class ForgeRunner:
                 scene_metadata=scene_metadata,
                 bpy_mod=bpy_mod,
                 on_repair=on_repair,
+                vlm_critic=vlm_critic,
             )
             reports.append(report)
+            if report.inspect_result is not None:
+                all_inspect_images.extend(report.inspect_result.image_paths)
             if not report.ok:
                 break
             scene_metadata["completed_steps"].append(step.step_id)
+
+        if emit_approval_gate:
+            contact_sheet_path: Path | None = None
+            if all_inspect_images and bpy_mod is not None:
+                contact_sheet_path = build_contact_sheet(
+                    all_inspect_images,
+                    self.forge_dir / "exports" / f"{stage_name}_approval_sheet.png",
+                    cols=2,
+                    bpy_mod=bpy_mod,
+                )
+            step_summaries = [
+                {
+                    "step_id": r.step_id,
+                    "ok": r.ok,
+                    "attempts": r.attempts,
+                    "vlm_severity": r.vlm_verdict.severity if r.vlm_verdict else None,
+                    "vlm_summary": r.vlm_verdict.summary if r.vlm_verdict else None,
+                    "error": r.error or None,
+                }
+                for r in reports
+            ]
+            write_approval_gate(
+                self.forge_dir,
+                stage_name=stage_name,
+                step_summaries=step_summaries,
+                contact_sheet_path=contact_sheet_path,
+            )
 
         return reports
 
@@ -158,11 +203,14 @@ class ForgeRunner:
         scene_metadata: dict[str, Any],
         bpy_mod=None,
         on_repair: Callable[[StepSpec, int, str], dict[str, Any] | None] | None = None,
+        vlm_critic: VLMCriticFn | None = None,
     ) -> StepExecutionReport:
         params = dict(step.params)
         last_error = ""
         last_worker: WorkerResult | None = None
         last_qa: QAResult | None = None
+        last_inspect: RenderInspectResult | None = None
+        last_vlm: VLMCritiqueVerdict | None = None
 
         for attempt in range(1, self.max_attempts + 1):
             with _HEAVY_WORKER_LOCK:
@@ -193,6 +241,7 @@ class ForgeRunner:
             # Run socket-specific QA + append-only merge
             merge_res: MergeResult | None = None
             inspect_res: RenderInspectResult | None = None
+            vlm_verdict: VLMCritiqueVerdict | None = None
 
             if contract.output_socket in ("mesh", "collection"):
                 if bpy_mod is None:
@@ -224,14 +273,33 @@ class ForgeRunner:
                     continue
 
                 if step.render_inspect_mode:
-                    inspect_dir = self.forge_dir / "exports" / step.step_id / "inspect"
+                    inspect_dir = self.forge_dir / "exports" / step.step_id / f"inspect_a{attempt}"
                     inspect_res = render_inspect(
                         inspect_dir,
                         mode=step.render_inspect_mode,
                         engine=step.render_engine,
+                        resolution=step.render_resolution,
                         target_collection=col,
                         bpy_mod=bpy_mod,
                     )
+                    last_inspect = inspect_res
+                    if vlm_critic is not None:
+                        vlm_verdict = vlm_critic(
+                            step.step_id,
+                            inspect_res.image_paths,
+                            step.task_goal or contract.description,
+                        )
+                        last_vlm = vlm_verdict
+                        if not vlm_verdict.passed:
+                            last_error = vlm_verdict.to_feedback_text()
+                            if attempt < self.max_attempts and on_repair is not None:
+                                updated = on_repair(step, attempt, last_error)
+                                if updated is not None:
+                                    params = updated
+                                    continue
+                            if attempt == self.max_attempts:
+                                break
+                            continue
 
             elif contract.output_socket == "data_table":
                 assert wres.data_table_path is not None
@@ -264,14 +332,33 @@ class ForgeRunner:
                     )
                     if step.render_inspect_mode:
                         col = bpy_mod.data.collections.get(merge_res.collection_name)
-                        inspect_dir = self.forge_dir / "exports" / step.step_id / "inspect"
+                        inspect_dir = self.forge_dir / "exports" / step.step_id / f"inspect_a{attempt}"
                         inspect_res = render_inspect(
                             inspect_dir,
                             mode=step.render_inspect_mode,
                             engine=step.render_engine,
+                            resolution=step.render_resolution,
                             target_collection=col,
                             bpy_mod=bpy_mod,
                         )
+                        last_inspect = inspect_res
+                        if vlm_critic is not None:
+                            vlm_verdict = vlm_critic(
+                                step.step_id,
+                                inspect_res.image_paths,
+                                step.task_goal or contract.description,
+                            )
+                            last_vlm = vlm_verdict
+                            if not vlm_verdict.passed:
+                                last_error = vlm_verdict.to_feedback_text()
+                                if attempt < self.max_attempts and on_repair is not None:
+                                    updated = on_repair(step, attempt, last_error)
+                                    if updated is not None:
+                                        params = updated
+                                        continue
+                                if attempt == self.max_attempts:
+                                    break
+                                continue
 
             return StepExecutionReport(
                 step_id=step.step_id,
@@ -281,6 +368,7 @@ class ForgeRunner:
                 qa_result=last_qa,
                 merge_result=merge_res,
                 inspect_result=inspect_res,
+                vlm_verdict=vlm_verdict,
                 needs_user_intervention=False,
             )
 
@@ -290,6 +378,8 @@ class ForgeRunner:
             attempts=self.max_attempts,
             worker_result=last_worker,
             qa_result=last_qa,
+            inspect_result=last_inspect,
+            vlm_verdict=last_vlm,
             needs_user_intervention=True,
             error=last_error,
         )

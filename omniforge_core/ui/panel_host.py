@@ -1,8 +1,10 @@
-"""Minimal Blender 5.3.1 UI panel for launching steps, snapshots, and rollback."""
+"""Blender 5.3.1 UI panel for snapshots, rollback, job_manifest routing, and Approval Gate status."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 try:
     import bpy  # type: ignore
@@ -14,6 +16,15 @@ def _default_forge_dir() -> Path:
     if bpy is not None and bpy.data.filepath:
         return Path(bpy.data.filepath).resolve().parent / ".forge"
     return Path.cwd() / ".forge"
+
+
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 
 if bpy is not None:
@@ -50,6 +61,19 @@ if bpy is not None:
             return {"FINISHED"}
 
 
+    class OMNIFORGE_OT_purge_orphans(bpy.types.Operator):
+        bl_idname = "omniforge.purge_orphans"
+        bl_label = "Purge Orphans"
+        bl_description = "Run Blender 5.3.1 recursive local orphans_purge"
+
+        def execute(self, context):
+            from ..compat.compat_53 import purge_orphans
+
+            removed = purge_orphans(bpy_mod=bpy)
+            self.report({"INFO"}, f"Purged {removed} orphan data-block(s)")
+            return {"FINISHED"}
+
+
     class OMNIFORGE_PT_main_panel(bpy.types.Panel):
         bl_label = "OmniForge"
         bl_idname = "OMNIFORGE_PT_main_panel"
@@ -59,11 +83,15 @@ if bpy is not None:
 
         def draw(self, context):
             layout = self.layout
+            forge_dir = _default_forge_dir()
+
             col = layout.column(align=True)
-            col.label(text="Kernel: Blender 5.3.1")
+            col.label(text="Kernel: Blender 5.3.1 (Phase 2)")
             col.operator("omniforge.create_snapshot", icon="FILE_TICK")
             col.operator("omniforge.rollback_snapshot", icon="LOOP_BACK")
+            col.operator("omniforge.purge_orphans", icon="TRASH")
 
+            # Step Collections
             forge_cols = [
                 c.name for c in bpy.data.collections if c.name.startswith("forge::step::")
             ]
@@ -72,10 +100,27 @@ if bpy is not None:
             for cname in forge_cols[:8]:
                 box.label(text=cname, icon="OUTLINER_COLLECTION")
 
+            # Job Manifest Routing Summary
+            jm = _read_json_safe(forge_dir / "job_manifest.json")
+            if jm and "summary" in jm:
+                s = jm["summary"]
+                jbox = layout.box()
+                jbox.label(text="Job Manifest", icon="CONSOLE")
+                jbox.label(text=f"Total: {s.get('total', 0)} | GPU Offload: {s.get('gpu_offload_count', 0)}")
+                jbox.label(text=f"Parallel DAG: {s.get('parallel_dag', 0)} | Stateful: {s.get('sequential_stateful', 0)}")
+
+            # Approval Gate Status
+            ag = _read_json_safe(forge_dir / "approval_gate.json")
+            if ag:
+                abox = layout.box()
+                abox.label(text=f"Approval Gate: {ag.get('status', 'UNKNOWN')}", icon="CHECKMARK")
+                abox.label(text=f"Stage: {ag.get('stage_name', '-')}")
+
 
     _CLASSES = (
         OMNIFORGE_OT_create_snapshot,
         OMNIFORGE_OT_rollback_snapshot,
+        OMNIFORGE_OT_purge_orphans,
         OMNIFORGE_PT_main_panel,
     )
 else:  # pragma: no cover
