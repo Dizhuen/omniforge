@@ -1,0 +1,10 @@
+{
+  "id": "street_lamp_v1",
+  "entrypoint": "cartridge.py:build",
+  "inputs": {
+    "height_m": { "type": "float", "min": 2.5, "max": 8.0, "default": 4.5 },
+    "arm_length_m": { "type": "float", "min": 0.4, "max": 2.0, "default": 0.9 }
+  },
+  "output_socket": "collection",
+  "description": "Modular street lamp assembly with lantern, point light, and collision proxy"
+}

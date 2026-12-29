@@ -1,0 +1,10 @@
+{
+  "id": "glb_export_v1",
+  "entrypoint": "cartridge.py:build",
+  "inputs": {
+    "height_m": { "type": "float", "min": 1.5, "max": 5.0, "default": 2.6 },
+    "sign_count": { "type": "int", "min": 1, "max": 4, "default": 2 }
+  },
+  "output_socket": "export_bundle",
+  "description": "Procedural directional signpost exported as GLB bundle with SHA-256 manifest"
+}

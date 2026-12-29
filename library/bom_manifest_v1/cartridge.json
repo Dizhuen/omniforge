@@ -1,0 +1,11 @@
+{
+  "id": "bom_manifest_v1",
+  "entrypoint": "cartridge.py:build",
+  "inputs": {
+    "floors": { "type": "int", "min": 1, "max": 20, "default": 4 },
+    "width_m": { "type": "float", "min": 4.0, "max": 40.0, "default": 10.0 },
+    "district_name": { "type": "str", "default": "sector_a" }
+  },
+  "output_socket": "data_table",
+  "description": "Deterministic bill-of-materials JSON table for modular architectural blocks"
+}

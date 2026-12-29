@@ -1,0 +1,11 @@
+{
+  "id": "wooden_crate_v1",
+  "entrypoint": "cartridge.py:build",
+  "inputs": {
+    "size_m": { "type": "float", "min": 0.3, "max": 3.0, "default": 1.0 },
+    "slat_count": { "type": "int", "min": 2, "max": 8, "default": 4 }
+  },
+  "output_socket": "mesh",
+  "printable_cad": true,
+  "description": "Manifold wooden cargo crate prop"
+}

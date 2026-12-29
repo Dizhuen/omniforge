@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "omniforge_core"
+version = "0.1.0"
+name = "OmniForge Core"
+tagline = "Pragmatic AI-agent execution kernel for Blender 5.3.1"
+maintainer = "OmniForge Contributors"
+type = "add-on"
+
+# Supported Blender version (strictly >= 5.3.0, without max = "5.3.0")
+blender_version_min = "5.3.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+[permissions]
+files = "Read and write isolated step outputs, snapshots, and exports under .forge/"

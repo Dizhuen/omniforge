@@ -1,0 +1,25 @@
+name: OmniForge Phase 1 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-bpy-531:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.13 and bpy==5.3.1
+        run: |
+          uv venv --python 3.13 .venv
+          uv pip install --python .venv/bin/python bpy==5.3.1 pytest
+      - name: Run live Blender 5.3.1 test suite
+        env:
+          TMPDIR: ${{ github.workspace }}/.tmp
+          XDG_CACHE_HOME: ${{ github.workspace }}/.cache
+        run: |
+          mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
+          .venv/bin/pytest -v

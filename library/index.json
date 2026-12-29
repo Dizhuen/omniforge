@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "cartridges": [
+    {
+      "id": "wooden_crate_v1",
+      "summary": "Manifold wooden cargo crate prop with corner posts and slats",
+      "inputs": ["size_m", "slat_count"],
+      "output_socket": "mesh"
+    },
+    {
+      "id": "street_lamp_v1",
+      "summary": "Modular street lamp assembly with lantern, light, and collision proxy",
+      "inputs": ["height_m", "arm_length_m"],
+      "output_socket": "collection"
+    },
+    {
+      "id": "modular_building_v1",
+      "summary": "Parametric multi-story modular building with windows and roof cornice",
+      "inputs": ["floors", "width_m"],
+      "output_socket": "collection"
+    },
+    {
+      "id": "bom_manifest_v1",
+      "summary": "Deterministic bill-of-materials JSON table for modular architectural blocks",
+      "inputs": ["floors", "width_m", "district_name"],
+      "output_socket": "data_table"
+    },
+    {
+      "id": "glb_export_v1",
+      "summary": "Procedural directional signpost exported as GLB bundle with SHA-256 manifest",
+      "inputs": ["height_m", "sign_count"],
+      "output_socket": "export_bundle"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "id": "modular_building_v1",
+  "entrypoint": "cartridge.py:build",
+  "inputs": {
+    "floors": { "type": "int", "min": 1, "max": 12, "default": 4 },
+    "width_m": { "type": "float", "min": 4.0, "max": 30.0, "default": 10.0 }
+  },
+  "output_socket": "collection"
+}
