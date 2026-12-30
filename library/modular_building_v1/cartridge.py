@@ -22,7 +22,6 @@ def _link_mesh(ctx, name: str, bm, rgba: tuple[float, float, float, float], roug
     ctx.set_forge_role(obj, "render_primary")
 
     mat = bpy.data.materials.new(name=f"{name}_mat")
-    mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
     if bsdf is not None:
         bsdf.inputs["Base Color"].default_value = rgba

@@ -70,6 +70,9 @@ def test_failed_mesh_step_rolls_back_scene_cleanly(tmp_path: Path):
     po = bpy.data.objects.new("KEEP_ME_OBJ", pm)
     bpy.context.scene.collection.objects.link(po)
 
+    objs_before = set(bpy.data.objects.keys())
+    meshes_before = set(bpy.data.meshes.keys())
+
     runner = ForgeRunner(forge_dir=tmp_path / ".forge", python_executable=sys.executable)
     reports = runner.run_dag(
         [StepSpec(step_id="bad_mesh_step", cartridge_dir=bad_dir)],
@@ -80,9 +83,12 @@ def test_failed_mesh_step_rolls_back_scene_cleanly(tmp_path: Path):
     assert reports[0].attempts == 3
     assert reports[0].rolled_back_snapshot_id is not None
 
-    # Scene must be completely clean of the failed step's objects and collection
+    # Scene must be completely clean of the failed step's objects, meshes, and collection
     assert "forge::step::bad_mesh_step" not in bpy.data.collections
     assert "BAD_LEAK_OBJ" not in bpy.data.objects
+    assert "bad_nan_m" not in bpy.data.meshes
+    assert set(bpy.data.objects.keys()) == objs_before
+    assert set(bpy.data.meshes.keys()) == meshes_before
     assert "KEEP_ME_OBJ" in bpy.data.objects
 
 
@@ -135,10 +141,10 @@ def test_data_table_and_export_bundle_qa_repair_loop(tmp_path: Path):
         encoding="utf-8",
     )
 
-    repaired_steps: list[str] = []
+    repaired_steps: list[tuple[str, int, str]] = []
 
     def on_repair(step: StepSpec, attempt: int, error_text: str):
-        repaired_steps.append(f"{step.step_id}:a{attempt}:{error_text}")
+        repaired_steps.append((step.step_id, attempt, error_text))
         return {"mode": "fixed"}
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -165,6 +171,10 @@ def test_data_table_and_export_bundle_qa_repair_loop(tmp_path: Path):
     assert reports[0].ok is True and reports[0].attempts == 2
     assert reports[1].ok is True and reports[1].attempts == 2
     assert len(repaired_steps) == 2
+    assert repaired_steps[0][0] == "step_dt" and repaired_steps[0][2].strip() != ""
+    assert "required_ok" in repaired_steps[0][2]
+    assert repaired_steps[1][0] == "step_eb" and repaired_steps[1][2].strip() != ""
+    assert "zero-length" in repaired_steps[1][2] or "artifact.txt" in repaired_steps[1][2]
 
 
 def test_runner_vm_strict_mode_defers_gpu_host_step(tmp_path: Path):
@@ -265,6 +275,80 @@ def test_spatial_qa_overlap_grounding_and_materials():
     nomat.data.materials.append(bpy.data.materials.new("fixed_mat"))
     assert check_mesh_or_collection(col, spatial_qa=SpatialQAConfig(check_materials=True)).passed is True
 
+    # 4. EMPTY Collection-Instance QA: non-zero instance_offset, floating, sunken, missing_material, NaN
+    from omniforge_core.qa.checks import compute_object_world_aabb
+    import math
+
+    asset_col = bpy.data.collections.new("asset::offset_prop")
+    asset_col.instance_offset = (10.0, 0.0, 2.0)
+    asset_box = _make_box_obj(asset_col, "offset_child", (10.0, 0.0, 3.0), (2.0, 2.0, 2.0), with_mat=True)
+    # Local child Z spans [2.0, 4.0]; subtracting instance_offset=(10, 0, 2) puts local AABB at X[-1,1], Y[-1,1], Z[0,2]
+    bpy.context.view_layer.update()
+
+    inst1 = bpy.data.objects.new("inst_prop_1", None)
+    inst1.instance_type = "COLLECTION"
+    inst1.instance_collection = asset_col
+    inst1.location = (14.0, 0.0, 0.0)
+    inst1["forge_role"] = "render_primary"
+    col.objects.link(inst1)
+    bpy.context.view_layer.update()
+
+    aabb1 = compute_object_world_aabb(inst1)
+    assert aabb1 is not None
+    assert abs(aabb1[0][0] - 13.0) < 1e-4 and abs(aabb1[1][0] - 15.0) < 1e-4
+    assert abs(aabb1[0][2] - 0.0) < 1e-4 and abs(aabb1[1][2] - 2.0) < 1e-4
+
+    res_inst_ok = check_mesh_or_collection(
+        col,
+        spatial_qa=SpatialQAConfig(check_overlap=True, check_grounding=True, ground_z=0.0, check_materials=True),
+    )
+    assert res_inst_ok.passed is True, res_inst_ok.errors
+    assert res_inst_ok.metrics["instance_count"] == 1
+    assert res_inst_ok.metrics["total_verts"] > 0
+
+    # Floating EMPTY instance
+    inst1.location.z = 2.0
+    bpy.context.view_layer.update()
+    res_inst_float = check_mesh_or_collection(col, spatial_qa=SpatialQAConfig(check_grounding=True, ground_z=0.0))
+    assert res_inst_float.passed is False
+    assert any("floating" in e and "inst_prop_1" in e for e in res_inst_float.errors)
+
+    # Sunken EMPTY instance
+    inst1.location.z = -1.0
+    bpy.context.view_layer.update()
+    res_inst_sunk = check_mesh_or_collection(col, spatial_qa=SpatialQAConfig(check_grounding=True, ground_z=0.0))
+    assert res_inst_sunk.passed is False
+    assert any("sunken" in e and "inst_prop_1" in e for e in res_inst_sunk.errors)
+
+    # Restore grounded Z, test missing_material inside EMPTY instance
+    inst1.location.z = 0.0
+    asset_box.data.materials.clear()
+    bpy.context.view_layer.update()
+    res_inst_mat = check_mesh_or_collection(col, spatial_qa=SpatialQAConfig(check_materials=True))
+    assert res_inst_mat.passed is False
+    assert any("missing_material" in e and "offset_child" in e for e in res_inst_mat.errors)
+
+    # Restore material, add 2nd instance sharing same mesh, inject NaN -> must FAIL once (deduplicated)
+    asset_box.data.materials.append(bpy.data.materials.new("restored_mat"))
+    inst2 = bpy.data.objects.new("inst_prop_2", None)
+    inst2.instance_type = "COLLECTION"
+    inst2.instance_collection = asset_col
+    inst2.location = (20.0, 0.0, 0.0)
+    inst2["forge_role"] = "render_primary"
+    col.objects.link(inst2)
+    bpy.context.view_layer.update()
+
+    res_two_inst = check_mesh_or_collection(col, spatial_qa=SpatialQAConfig(check_overlap=True, check_grounding=True, check_materials=True))
+    assert res_two_inst.passed is True
+    assert res_two_inst.metrics["total_verts"] > res_two_inst.metrics["unique_verts"]
+
+    asset_box.data.vertices[0].co.x = math.nan
+    bpy.context.view_layer.update()
+    res_inst_nan = check_mesh_or_collection(col)
+    assert res_inst_nan.passed is False
+    nan_errs = [e for e in res_inst_nan.errors if "NaN/Inf" in e]
+    assert len(nan_errs) == 1, f"Expected deduplicated NaN error across 2 instances, got: {nan_errs}"
+
 
 # ---------------------------------------------------------------------------
 # Block 4: VLM parser, OpenAICompatibleVLMCritic payload, FileBackedVLMCritic
@@ -328,6 +412,130 @@ def test_vlm_critic_parser_and_adapters(tmp_path: Path):
     assert req_payload["model"] == "vlm-test"
     img_url = req_payload["messages"][0]["content"][1]["image_url"]["url"]
     assert img_url.startswith("data:image/png;base64,")
+
+    # FileBackedVLMCritic with missing verdict file -> fail-closed
+    res_fb_missing = fb("nonexistent_step_id", [dummy_png], "test")
+    assert res_fb_missing.passed is False
+    assert res_fb_missing.severity == "critical"
+    assert res_fb_missing.issues[0].category == "vlm_verdict_missing"
+
+
+def test_openai_compatible_vlm_critic_live_http(tmp_path: Path):
+    """Live local HTTP server test for OpenAICompatibleVLMCritic.__call__()."""
+    import base64
+    import http.server
+    import threading
+
+    png_bytes = b"\x89PNG\r\n\x1a\nLIVE_HTTP_TEST_PNG"
+    png_path = tmp_path / "shot_0.png"
+    png_path.write_bytes(png_bytes)
+    expected_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+    state: dict[str, object] = {
+        "mode": "pass",
+        "last_auth": None,
+        "last_body": None,
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            state["last_auth"] = self.headers.get("Authorization")
+            state["last_body"] = json.loads(raw)
+            mode = state["mode"]
+            if mode == "http_500":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"internal server error")
+                return
+            if mode == "bad_json":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{broken-json")
+                return
+            if mode == "pass":
+                content = json.dumps({"passed": True, "severity": "ok", "summary": "Looks great", "issues": []})
+            elif mode == "fail_fenced":
+                content = (
+                    "```json\n"
+                    + json.dumps(
+                        {
+                            "passed": False,
+                            "severity": "critical",
+                            "summary": "Floating roof",
+                            "issues": [
+                                {
+                                    "category": "floating",
+                                    "severity": "critical",
+                                    "description": "Roof detached",
+                                    "suggested_fix": "Lower roof",
+                                }
+                            ],
+                        }
+                    )
+                    + "\n```"
+                )
+            else:
+                content = "{}"
+            envelope = {"choices": [{"message": {"content": content}}]}
+            encoded = json.dumps(envelope).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/v1/chat/completions"
+        critic = OpenAICompatibleVLMCritic(api_url=url, api_key="secret-token-123", model="test-vlm", timeout_sec=5.0)
+
+        # 1. PASS + Authorization header + base64 PNG check
+        state["mode"] = "pass"
+        v_pass = critic("step_http", [png_path], "Inspect district")
+        assert v_pass.passed is True
+        assert v_pass.severity == "ok"
+        assert state["last_auth"] == "Bearer secret-token-123"
+        req_body = state["last_body"]
+        assert isinstance(req_body, dict)
+        img_url = req_body["messages"][0]["content"][1]["image_url"]["url"]
+        assert img_url == f"data:image/png;base64,{expected_b64}"
+
+        # 2. FAIL inside ```json code fence
+        state["mode"] = "fail_fenced"
+        v_fail = critic("step_http", [png_path], "Inspect district")
+        assert v_fail.passed is False
+        assert v_fail.severity == "critical"
+        assert len(v_fail.issues) == 1 and v_fail.issues[0].category == "floating"
+
+        # 3. HTTP 500 -> fail-closed
+        state["mode"] = "http_500"
+        v_500 = critic("step_http", [png_path], "Inspect district")
+        assert v_500.passed is False
+        assert v_500.issues[0].category == "vlm_network_error"
+
+        # 4. Broken JSON -> fail-closed
+        state["mode"] = "bad_json"
+        v_bad = critic("step_http", [png_path], "Inspect district")
+        assert v_bad.passed is False
+        assert v_bad.issues[0].category == "vlm_envelope_error"
+
+        # 5. Empty api_url -> fail-closed
+        empty_critic = OpenAICompatibleVLMCritic(api_url="", api_key="k", model="m")
+        v_empty = empty_critic("step_http", [png_path], "Inspect district")
+        assert v_empty.passed is False
+        assert v_empty.issues[0].category == "vlm_config_error"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -422,18 +630,150 @@ def test_worker_rss_watchdog_kills_memory_hog(tmp_path: Path):
     assert res.ok is False
     assert "MEMORY_LIMIT_EXCEEDED" in res.killed_reason
 
+    # PGID test: child subprocess (not parent worker) allocates 150 MiB RAM -> watchdog must kill whole PGID
+    pgid_dir = tmp_path / "pgid_hog"
+    pgid_dir.mkdir()
+    child_pid_file = tmp_path / ".forge_pgid" / "child_pid.txt"
+    (pgid_dir / "cartridge.json").write_text(
+        json.dumps(
+            {
+                "id": "pgid_hog_v1",
+                "entrypoint": "cartridge.py:build",
+                "inputs": {"pid_file": {"type": "str", "default": ""}},
+                "output_socket": "data_table",
+            }
+        ),
+        encoding="utf-8",
+    )
+    child_script = tmp_path / "pgid_child_hog.py"
+    child_script.write_text(
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "buf = bytearray(150 * 1024 * 1024)\n"
+        "for i in range(0, len(buf), 4096):\n"
+        "    buf[i] = 1\n"
+        "time.sleep(5.0)\n",
+        encoding="utf-8",
+    )
+    (pgid_dir / "cartridge.py").write_text(
+        "import subprocess, sys\n"
+        "def build(ctx, params):\n"
+        f"    proc = subprocess.Popen([sys.executable, {str(child_script)!r}, params['pid_file']])\n"
+        "    proc.wait()\n"
+        "    return {'child_rc': proc.returncode}\n",
+        encoding="utf-8",
+    )
+
+    res_pgid = run_cartridge_in_subprocess(
+        step_id="pgid_hog_1",
+        cartridge_dir=pgid_dir,
+        params={"pid_file": str(child_pid_file)},
+        forge_dir=tmp_path / ".forge_pgid",
+        python_executable=sys.executable,
+        timeout_sec=15.0,
+        max_rss_mib=75.0,
+        poll_interval_sec=0.01,
+    )
+    assert res_pgid.ok is False
+    assert "MEMORY_LIMIT_EXCEEDED" in res_pgid.killed_reason
+    # Confirm child process in the killed PGID is no longer alive
+    if child_pid_file.is_file():
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        alive = True
+        for _ in range(20):
+            stat_p = Path(f"/proc/{child_pid}/stat")
+            if not stat_p.exists():
+                alive = False
+                break
+            try:
+                content = stat_p.read_text(encoding="utf-8", errors="ignore")
+                rparen = content.rfind(")")
+                state = content[rparen + 2 :].split()[0] if rparen != -1 else ""
+                if state == "Z":
+                    alive = False
+                    break
+            except OSError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"Child PID {child_pid} survived PGID SIGKILL"
+
 
 def test_worker_bwrap_unshare_net_live(tmp_path: Path):
-    res = run_cartridge_in_subprocess(
-        step_id="bwrap_bom",
-        cartridge_dir=LIB_DIR / "bom_manifest_v1",
-        params={"floors": 3, "width_m": 8.0, "district_name": "bwrap_zone"},
-        forge_dir=tmp_path / ".forge",
-        python_executable=sys.executable,
-        use_bwrap=True,
+    """Verify bwrap --ro-bind / / blocks writes outside forge_dir and --unshare-net blocks host TCP."""
+    import socket
+
+    # Start a real host TCP listener on 127.0.0.1:0
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    host_port = srv.getsockname()[1]
+
+    outside_target = tmp_path / "outside_escape.txt"
+    probe_dir = tmp_path / "bwrap_probe"
+    probe_dir.mkdir()
+    (probe_dir / "cartridge.json").write_text(
+        json.dumps(
+            {
+                "id": "bwrap_probe_v1",
+                "entrypoint": "cartridge.py:build",
+                "inputs": {
+                    "outside_path": {"type": "str", "default": ""},
+                    "host_port": {"type": "int", "default": 0},
+                },
+                "output_socket": "data_table",
+            }
+        ),
+        encoding="utf-8",
     )
+    (probe_dir / "cartridge.py").write_text(
+        "import socket\n"
+        "from pathlib import Path\n"
+        "def build(ctx, params):\n"
+        "    outside_blocked = False\n"
+        "    try:\n"
+        "        Path(params['outside_path']).write_text('escape', encoding='utf-8')\n"
+        "    except OSError:\n"
+        "        outside_blocked = True\n"
+        "    net_blocked = False\n"
+        "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "    s.settimeout(1.0)\n"
+        "    try:\n"
+        "        s.connect(('127.0.0.1', int(params['host_port'])))\n"
+        "    except OSError:\n"
+        "        net_blocked = True\n"
+        "    finally:\n"
+        "        s.close()\n"
+        "    inside_file = ctx.export_dir / 'allowed.txt'\n"
+        "    inside_file.write_text('ok', encoding='utf-8')\n"
+        "    return {\n"
+        "        'outside_write_blocked': outside_blocked,\n"
+        "        'network_blocked': net_blocked,\n"
+        "        'inside_write_ok': inside_file.is_file(),\n"
+        "    }\n",
+        encoding="utf-8",
+    )
+
+    try:
+        res = run_cartridge_in_subprocess(
+            step_id="bwrap_probe_step",
+            cartridge_dir=probe_dir,
+            params={"outside_path": str(outside_target), "host_port": host_port},
+            forge_dir=tmp_path / ".forge",
+            python_executable=sys.executable,
+            use_bwrap=True,
+        )
+    finally:
+        srv.close()
+
     assert res.ok is True, res.traceback_text
     assert res.data_table_path is not None and res.data_table_path.is_file()
+    report = json.loads(res.data_table_path.read_text(encoding="utf-8"))
+    assert report["outside_write_blocked"] is True
+    assert report["network_blocked"] is True
+    assert report["inside_write_ok"] is True
+    assert not outside_target.exists()
 
 
 def test_context_builder_preserves_valid_json_under_tight_budget():

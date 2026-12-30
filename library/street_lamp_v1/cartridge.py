@@ -25,7 +25,6 @@ def build(ctx, params):
     arm = float(params["arm_length_m"])
 
     metal = bpy.data.materials.new(name=f"{ctx.step_id}_iron")
-    metal.use_nodes = True
     bsdf = metal.node_tree.nodes.get("Principled BSDF")
     if bsdf is not None:
         bsdf.inputs["Base Color"].default_value = (0.12, 0.14, 0.16, 1.0)
@@ -33,7 +32,6 @@ def build(ctx, params):
         bsdf.inputs["Roughness"].default_value = 0.38
 
     glass = bpy.data.materials.new(name=f"{ctx.step_id}_lantern_glass")
-    glass.use_nodes = True
     gbsdf = glass.node_tree.nodes.get("Principled BSDF")
     if gbsdf is not None:
         gbsdf.inputs["Base Color"].default_value = (1.0, 0.92, 0.72, 1.0)

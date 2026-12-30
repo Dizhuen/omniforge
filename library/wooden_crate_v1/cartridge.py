@@ -47,7 +47,6 @@ def build(ctx, params):
     ctx.set_forge_role(obj, "render_primary")
 
     mat = bpy.data.materials.new(name=f"{ctx.step_id}_wood_mat")
-    mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
     if bsdf is not None:
         tone = 0.04 * (rng.random() - 0.5)

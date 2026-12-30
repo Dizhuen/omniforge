@@ -331,6 +331,17 @@ def test_phase2_district_scene_with_real_clipping_repair_and_approval_gate(tmp_p
     ]
     assert len(inst_empties) == 4
 
+    # Strict leak check after retry rollback: exactly ONE asset::modular_building (no .001)
+    # and exact expected unique mesh count (3 ground/roads + 3 modular_building + 1 gn_lamps = 7)
+    asset_cols = [c.name for c in bpy.data.collections if c.name.startswith("asset::modular_building")]
+    assert asset_cols == ["asset::modular_building"], f"Leaked asset collections: {asset_cols}"
+    assert not any(".001" in c.name for c in bpy.data.collections), list(bpy.data.collections.keys())
+    assert len(bpy.data.meshes) == 7, f"Expected 7 unique meshes without retry leaks, got {len(bpy.data.meshes)}: {list(bpy.data.meshes.keys())}"
+    assert not any(".001" in m.name for m in bpy.data.meshes), list(bpy.data.meshes.keys())
+    assert reports[0].qa_result is not None
+    assert reports[0].qa_result.metrics["total_verts"] > reports[0].qa_result.metrics["unique_verts"]
+    assert reports[0].qa_result.metrics["unique_mesh_count"] == 7
+
     gate_path = forge_dir / "approval_gate.json"
     assert gate_path.is_file()
     gate = json.loads(gate_path.read_text(encoding="utf-8"))

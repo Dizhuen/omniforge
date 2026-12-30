@@ -55,6 +55,15 @@ def _expand_aabb_with_mesh(mesh, world_matrix, min_co: list[float], max_co: list
     return True
 
 
+def _instance_world_matrix(world_mat, inst_col):
+    from mathutils import Matrix, Vector  # type: ignore
+
+    offset = Vector(inst_col.instance_offset)
+    if offset.length_squared > 0.0:
+        return world_mat @ Matrix.Translation(-offset)
+    return world_mat
+
+
 def _expand_aabb_for_object(
     obj,
     parent_matrix,
@@ -73,9 +82,10 @@ def _expand_aabb_for_object(
         return _expand_aabb_with_mesh(obj.data, world_mat, min_co, max_co)
 
     if obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+        inst_mat = _instance_world_matrix(world_mat, obj.instance_collection)
         found_any = False
         for child in obj.instance_collection.all_objects:
-            if _expand_aabb_for_object(child, world_mat, min_co, max_co, depth=depth + 1):
+            if _expand_aabb_for_object(child, inst_mat, min_co, max_co, depth=depth + 1):
                 found_any = True
         return found_any
 
@@ -108,27 +118,53 @@ def _iter_referenced_meshes(obj, depth: int = 0):
             yield from _iter_referenced_meshes(child, depth=depth + 1)
 
 
-def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], dict[str, Any]]:
+def _iter_referenced_meshes_with_matrix(obj, parent_matrix=None, depth: int = 0):
+    if depth > 8:
+        return
+    if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+        return
+    world_mat = parent_matrix @ obj.matrix_world if parent_matrix is not None else obj.matrix_world
+    if obj.type == "MESH" and obj.data is not None:
+        yield (
+            obj.name,
+            obj.data,
+            world_mat,
+            obj.get("forge_role", "render_primary"),
+            bool(obj.hide_render),
+        )
+    elif obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+        inst_mat = _instance_world_matrix(world_mat, obj.instance_collection)
+        for child in obj.instance_collection.all_objects:
+            yield from _iter_referenced_meshes_with_matrix(child, inst_mat, depth=depth + 1)
+
+
+def _check_mesh_data(
+    owner_name: str,
+    mesh,
+    world_matrix,
+    *,
+    printable_cad: bool = False,
+    role: str = "render_primary",
+    hide_render: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
     errors: list[str] = []
-    mesh = obj.data
     vert_count = len(mesh.vertices)
     poly_count = len(mesh.polygons)
 
     if vert_count == 0 or poly_count == 0:
-        errors.append(f"Mesh object {obj.name!r} has empty geometry (verts={vert_count}, polys={poly_count})")
+        errors.append(f"Mesh object {owner_name!r} has empty geometry (verts={vert_count}, polys={poly_count})")
         return errors, {"verts": vert_count, "polys": poly_count}
 
     min_co = [math.inf, math.inf, math.inf]
     max_co = [-math.inf, -math.inf, -math.inf]
-    mw = obj.matrix_world
 
     for v in mesh.vertices:
         if not _is_finite_vec(v.co):
-            errors.append(f"Mesh object {obj.name!r} contains NaN/Inf vertex coordinates")
+            errors.append(f"Mesh object {owner_name!r} contains NaN/Inf vertex coordinates")
             break
-        wco = mw @ v.co
+        wco = world_matrix @ v.co
         if not _is_finite_vec(wco):
-            errors.append(f"Mesh object {obj.name!r} has non-finite world transform")
+            errors.append(f"Mesh object {owner_name!r} has non-finite world transform")
             break
         for i in range(3):
             c = float(wco[i])
@@ -139,11 +175,10 @@ def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], 
 
     dims = [max_co[i] - min_co[i] for i in range(3)] if not errors else [0.0, 0.0, 0.0]
     if not errors and max(dims) <= 1e-7:
-        errors.append(f"Mesh object {obj.name!r} has degenerate zero-size bounds")
+        errors.append(f"Mesh object {owner_name!r} has degenerate zero-size bounds")
 
-    role = obj.get("forge_role", "render_primary")
-    if role == "render_primary" and bool(obj.hide_render):
-        errors.append(f"Primary mesh object {obj.name!r} is hidden from render (hide_render=True)")
+    if role == "render_primary" and hide_render:
+        errors.append(f"Primary mesh object {owner_name!r} is hidden from render (hide_render=True)")
 
     if printable_cad and not errors:
         import bmesh  # type: ignore
@@ -154,7 +189,7 @@ def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], 
             non_manifold = sum(1 for e in bm.edges if not e.is_manifold)
             if non_manifold > 0:
                 errors.append(
-                    f"printable_cad mesh {obj.name!r} has {non_manifold} non-manifold edge(s)"
+                    f"printable_cad mesh {owner_name!r} has {non_manifold} non-manifold edge(s)"
                 )
         finally:
             bm.free()
@@ -166,6 +201,17 @@ def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], 
         "bounds_min": [round(c, 5) for c in min_co] if not errors else None,
         "bounds_max": [round(c, 5) for c in max_co] if not errors else None,
     }
+
+
+def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], dict[str, Any]]:
+    return _check_mesh_data(
+        obj.name,
+        obj.data,
+        obj.matrix_world,
+        printable_cad=printable_cad,
+        role=obj.get("forge_role", "render_primary"),
+        hide_render=bool(obj.hide_render),
+    )
 
 
 def check_mesh_or_collection(
@@ -201,6 +247,10 @@ def check_mesh_or_collection(
 
     total_verts = 0
     total_polys = 0
+    unique_verts = 0
+    unique_polys = 0
+    unique_mesh_names: set[str] = set()
+    checked_geom_meshes: set[str] = set()
     render_primary_count = 0
     world_aabbs: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {}
 
@@ -211,11 +261,40 @@ def check_mesh_or_collection(
         elif role == "render_primary":
             render_primary_count += 1
 
-        if obj.type == "MESH":
+        if obj.type == "MESH" and obj.data is not None:
+            mesh = obj.data
             obj_errs, m = _check_mesh_object(obj, printable_cad=printable_cad)
             errors.extend(obj_errs)
+            checked_geom_meshes.add(mesh.name)
             total_verts += m["verts"]
             total_polys += m["polys"]
+            if mesh.name not in unique_mesh_names:
+                unique_mesh_names.add(mesh.name)
+                unique_verts += m["verts"]
+                unique_polys += m["polys"]
+        elif obj in inst_objs:
+            if role == "render_primary" and bool(obj.hide_render):
+                errors.append(f"Primary instance object {obj.name!r} is hidden from render (hide_render=True)")
+            for child_name, child_mesh, child_wmat, child_role, child_hide in _iter_referenced_meshes_with_matrix(obj):
+                v_cnt = len(child_mesh.vertices)
+                p_cnt = len(child_mesh.polygons)
+                total_verts += v_cnt
+                total_polys += p_cnt
+                if child_mesh.name not in unique_mesh_names:
+                    unique_mesh_names.add(child_mesh.name)
+                    unique_verts += v_cnt
+                    unique_polys += p_cnt
+                if child_mesh.name not in checked_geom_meshes:
+                    checked_geom_meshes.add(child_mesh.name)
+                    inst_errs, _ = _check_mesh_data(
+                        f"{obj.name}::{child_name}",
+                        child_mesh,
+                        child_wmat,
+                        printable_cad=printable_cad,
+                        role=child_role,
+                        hide_render=child_hide,
+                    )
+                    errors.extend(inst_errs)
 
         if role == "render_primary" and (obj.type == "MESH" or obj in inst_objs):
             aabb = compute_object_world_aabb(obj)
@@ -298,8 +377,11 @@ def check_mesh_or_collection(
             "object_count": len(objects),
             "mesh_count": len(mesh_objs),
             "instance_count": len(inst_objs),
+            "unique_mesh_count": len(unique_mesh_names),
             "total_verts": total_verts,
             "total_polys": total_polys,
+            "unique_verts": unique_verts,
+            "unique_polys": unique_polys,
             "render_primary_count": render_primary_count,
             "world_aabbs": world_aabbs,
             "defects": defects,

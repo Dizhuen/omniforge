@@ -272,8 +272,20 @@ class ForgeRunner:
                 )
 
         owned_col_name = f"forge::step::{step.step_id}"
+        rolled_back_id: str | None = None
+
+        def _rollback_step_scene() -> str | None:
+            if bpy_mod is None:
+                return None
+            if pre_step_snap is not None:
+                self.snapshots.rollback(pre_step_snap.snapshot_id, bpy_mod=bpy_mod)
+                return pre_step_snap.snapshot_id
+            remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
+            purge_orphans(bpy_mod=bpy_mod)
+            return None
 
         for attempt in range(1, self.max_attempts + 1):
+            rolled_back_id = None
             with _HEAVY_WORKER_LOCK:
                 wres = run_cartridge_in_subprocess(
                     step_id=step.step_id,
@@ -320,8 +332,7 @@ class ForgeRunner:
                 last_qa = qa_res
                 if not qa_res.passed:
                     last_error = "; ".join(qa_res.errors)
-                    remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
-                    purge_orphans(bpy_mod=bpy_mod)
+                    rolled_back_id = _rollback_step_scene()
                     params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                     continue
 
@@ -345,8 +356,7 @@ class ForgeRunner:
                         last_vlm = vlm_verdict
                         if not vlm_verdict.passed:
                             last_error = vlm_verdict.to_feedback_text()
-                            remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
-                            purge_orphans(bpy_mod=bpy_mod)
+                            rolled_back_id = _rollback_step_scene()
                             params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                             continue
 
@@ -402,8 +412,7 @@ class ForgeRunner:
                             last_vlm = vlm_verdict
                             if not vlm_verdict.passed:
                                 last_error = vlm_verdict.to_feedback_text()
-                                remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
-                                purge_orphans(bpy_mod=bpy_mod)
+                                rolled_back_id = _rollback_step_scene()
                                 params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                                 continue
 
@@ -420,14 +429,8 @@ class ForgeRunner:
             )
 
         # All attempts failed -> guarantee clean scene state via pre_step snapshot rollback
-        rolled_back_id: str | None = None
-        if bpy_mod is not None:
-            if pre_step_snap is not None:
-                self.snapshots.rollback(pre_step_snap.snapshot_id, bpy_mod=bpy_mod)
-                rolled_back_id = pre_step_snap.snapshot_id
-            else:
-                remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
-                purge_orphans(bpy_mod=bpy_mod)
+        if bpy_mod is not None and rolled_back_id is None:
+            rolled_back_id = _rollback_step_scene()
 
         return StepExecutionReport(
             step_id=step.step_id,

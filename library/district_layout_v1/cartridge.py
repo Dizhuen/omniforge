@@ -17,7 +17,6 @@ from omniforge_core.kernel.geonodes import create_grid_instance_modifier
 
 def _make_material(name: str, rgba: tuple[float, float, float, float], roughness: float = 0.8):
     mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
     if bsdf is not None:
         bsdf.inputs["Base Color"].default_value = rgba
@@ -144,6 +143,7 @@ def build(ctx, params):
     depsgraph = bpy.context.evaluated_depsgraph_get()
     eval_obj = scatter_obj.evaluated_get(depsgraph)
     realized_mesh = bpy.data.meshes.new_from_object(eval_obj)
+    realized_mesh.name = f"{ctx.step_id}_gn_lamps_realized_mesh"
     scatter_obj.modifiers.clear()
     old_mesh = scatter_obj.data
     scatter_obj.data = realized_mesh
