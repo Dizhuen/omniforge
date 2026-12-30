@@ -1,0 +1,70 @@
+{
+  "id": "hero_prop",
+  "name": "Hero Prop / Detailed Asset",
+  "description": "Standalone detailed prop, furniture piece, lamp, crate, or hero asset.",
+  "keywords": [
+    "prop", "crate", "lamp", "chair", "table", "furniture", "weapon",
+    "lantern", "barrel", "chest", "hero", "asset",
+    "пропс", "ящик", "фонар", "мебел", "предмет", "артефакт", "стул", "стол"
+  ],
+  "stages": {
+    "PLAN_BUDGET": {
+      "allowed_sockets": ["data_table"],
+      "printable_cad": false,
+      "spatial_qa": null,
+      "anti_slop": {},
+      "inspect_modes": []
+    },
+    "BLOCKOUT": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": false,
+      "spatial_qa": {
+        "check_overlap": true,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0
+      },
+      "anti_slop": {},
+      "inspect_modes": ["hero_shot"]
+    },
+    "ASSEMBLY_DETAILING": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": false,
+      "spatial_qa": {
+        "check_overlap": false,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0
+      },
+      "anti_slop": {
+        "min_polys": 24
+      },
+      "inspect_modes": ["orbit_4view"]
+    },
+    "LOOKDEV_LIGHTING": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": false,
+      "spatial_qa": {
+        "check_overlap": false,
+        "check_grounding": true,
+        "check_materials": true,
+        "ground_z": 0.0
+      },
+      "anti_slop": {
+        "min_polys": 24,
+        "require_lighting": true,
+        "require_render_inspect": true,
+        "require_vlm_critic": true
+      },
+      "inspect_modes": ["orbit_4view"],
+      "default_inspect_mode": "orbit_4view"
+    },
+    "POLISH_EXPORT": {
+      "allowed_sockets": ["export_bundle", "data_table"],
+      "printable_cad": false,
+      "spatial_qa": null,
+      "anti_slop": {},
+      "inspect_modes": []
+    }
+  }
+}

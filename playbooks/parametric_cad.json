@@ -1,0 +1,69 @@
+{
+  "id": "parametric_cad",
+  "name": "Parametric CAD / 3D-Printable Part",
+  "description": "Watertight manifold engineering parts and mechanical assemblies for 3D printing or CAD export.",
+  "keywords": [
+    "cad", "printable", "3d print", "manifold", "watertight", "bracket",
+    "gear", "enclosure", "housing", "flange", "mechanical", "engineering",
+    "печать", "деталь", "инженер", "кронштейн", "корпус", "шестерн", "фланец", "чертеж"
+  ],
+  "stages": {
+    "PLAN_BUDGET": {
+      "allowed_sockets": ["data_table"],
+      "printable_cad": true,
+      "spatial_qa": null,
+      "anti_slop": {},
+      "inspect_modes": []
+    },
+    "BLOCKOUT": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": true,
+      "spatial_qa": {
+        "check_overlap": false,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0
+      },
+      "anti_slop": {},
+      "inspect_modes": ["hero_shot"]
+    },
+    "ASSEMBLY_DETAILING": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": true,
+      "spatial_qa": {
+        "check_overlap": false,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0
+      },
+      "anti_slop": {
+        "min_polys": 12
+      },
+      "inspect_modes": ["orbit_4view"]
+    },
+    "LOOKDEV_LIGHTING": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": true,
+      "spatial_qa": {
+        "check_overlap": false,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0
+      },
+      "anti_slop": {
+        "require_lighting": false,
+        "require_render_inspect": true,
+        "require_vlm_critic": true
+      },
+      "inspect_modes": ["orbit_4view"],
+      "default_inspect_mode": "orbit_4view"
+    },
+    "POLISH_EXPORT": {
+      "allowed_sockets": ["export_bundle", "data_table"],
+      "printable_cad": true,
+      "spatial_qa": null,
+      "anti_slop": {},
+      "inspect_modes": []
+    }
+  }
+}

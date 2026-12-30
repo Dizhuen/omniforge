@@ -1,0 +1,83 @@
+{
+  "id": "environment_modular",
+  "name": "Modular Environment / City District",
+  "description": "City blocks, streets, quarters, and exterior architectural environments built from modular instanced assets.",
+  "keywords": [
+    "city", "district", "quarter", "street", "urban", "town", "village",
+    "exterior", "environment", "neighborhood", "boulevard", "plaza",
+    "город", "квартал", "улиц", "экстерьер", "окружен", "район", "площад"
+  ],
+  "stages": {
+    "PLAN_BUDGET": {
+      "allowed_sockets": ["data_table"],
+      "printable_cad": false,
+      "spatial_qa": null,
+      "anti_slop": {},
+      "inspect_modes": []
+    },
+    "BLOCKOUT": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": false,
+      "spatial_qa": {
+        "check_overlap": true,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0,
+        "overlap_epsilon": 0.05,
+        "ground_tolerance": 0.2,
+        "max_penetration": 0.25
+      },
+      "anti_slop": {
+        "require_ground_plane": true
+      },
+      "inspect_modes": ["top_down"]
+    },
+    "ASSEMBLY_DETAILING": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": false,
+      "spatial_qa": {
+        "check_overlap": true,
+        "check_grounding": true,
+        "check_materials": false,
+        "ground_z": 0.0,
+        "overlap_epsilon": 0.05,
+        "ground_tolerance": 0.2,
+        "max_penetration": 0.25
+      },
+      "anti_slop": {
+        "min_collection_instances": 2,
+        "allow_geonodes_alternative": true,
+        "min_unique_meshes": 3,
+        "require_ground_plane": true
+      },
+      "inspect_modes": ["top_down", "eye_level"]
+    },
+    "LOOKDEV_LIGHTING": {
+      "allowed_sockets": ["mesh", "collection"],
+      "printable_cad": false,
+      "spatial_qa": {
+        "check_overlap": true,
+        "check_grounding": true,
+        "check_materials": true,
+        "ground_z": 0.0,
+        "overlap_epsilon": 0.05,
+        "ground_tolerance": 0.2,
+        "max_penetration": 0.25
+      },
+      "anti_slop": {
+        "require_lighting": true,
+        "require_render_inspect": true,
+        "require_vlm_critic": true
+      },
+      "inspect_modes": ["top_down", "eye_level", "orbit_4view"],
+      "default_inspect_mode": "street_showcase"
+    },
+    "POLISH_EXPORT": {
+      "allowed_sockets": ["export_bundle", "data_table"],
+      "printable_cad": false,
+      "spatial_qa": null,
+      "anti_slop": {},
+      "inspect_modes": []
+    }
+  }
+}

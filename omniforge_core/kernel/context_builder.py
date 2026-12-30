@@ -69,6 +69,8 @@ def build_stage2_codegen_context(
     repair_traceback: str | None = None,
     vlm_feedback: str | None = None,
     extra_snippets: str | None = None,
+    active_stage: str | None = None,
+    playbook: Any | None = None,
     max_tokens: int = STAGE2_MAX_TOKENS,
 ) -> str:
     """Build Stage 2 code generation / repair prompt context (target <= max_tokens).
@@ -86,6 +88,18 @@ def build_stage2_codegen_context(
 
     # Optional sections ordered from highest retention priority to lowest
     optional_items: list[tuple[str, str]] = []
+    if playbook is not None or active_stage is not None:
+        stage_info: dict[str, Any] = {}
+        if playbook is not None:
+            stage_info["playbook_id"] = playbook.id
+            stage_info["playbook_name"] = playbook.name
+        if active_stage is not None:
+            stage_info["active_stage"] = active_stage
+            if playbook is not None and active_stage in playbook.stages:
+                stage_info["stage_policy"] = playbook.policy_for(active_stage).to_prompt_dict()
+        optional_items.append(
+            ("## Active Stage-Gate & Playbook Constraints", json.dumps(stage_info, indent=2, ensure_ascii=False))
+        )
     if repair_traceback:
         optional_items.append(("## Repair: Last Execution Traceback", repair_traceback.strip()[-4000:]))
     if vlm_feedback:

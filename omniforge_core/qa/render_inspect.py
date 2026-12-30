@@ -1,11 +1,11 @@
-"""Kernel-controlled render_inspect: cameras, framing, role hiding, and File Output muting."""
+"""Kernel-controlled render_inspect: cameras, framing, eye_level/street_showcase, role hiding, and File Output muting."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from ..compat.compat_53 import (
     configure_render_engine,
@@ -14,7 +14,7 @@ from ..compat.compat_53 import (
 )
 from .checks import compute_object_world_aabb
 
-INSPECT_MODES = frozenset({"orbit_4view", "top_down", "hero_shot"})
+INSPECT_MODES = frozenset({"orbit_4view", "top_down", "hero_shot", "eye_level", "street_showcase"})
 
 
 @dataclass(frozen=True)
@@ -26,12 +26,22 @@ class RenderInspectResult:
     hidden_helper_objects: int
 
 
-def _compute_scene_bounds(objects: Iterable) -> tuple[tuple[float, float, float], float]:
+@dataclass(frozen=True)
+class _SceneBounds:
+    center: tuple[float, float, float]
+    radius: float
+    min_xyz: tuple[float, float, float]
+    max_xyz: tuple[float, float, float]
+    ground_z: float
+
+
+def _compute_scene_bounds_detailed(objects: Iterable, default_ground_z: float = 0.0) -> _SceneBounds:
     from mathutils import Vector  # type: ignore
 
     min_v = Vector((math.inf, math.inf, math.inf))
     max_v = Vector((-math.inf, -math.inf, -math.inf))
     found = False
+    ground_top_zs: list[float] = []
 
     for obj in objects:
         if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
@@ -41,6 +51,8 @@ def _compute_scene_bounds(objects: Iterable) -> tuple[tuple[float, float, float]
             continue
         found = True
         omin, omax = aabb
+        if bool(obj.get("forge_ground", False)):
+            ground_top_zs.append(float(omax[2]))
         min_v.x = min(min_v.x, omin[0])
         min_v.y = min(min_v.y, omin[1])
         min_v.z = min(min_v.z, omin[2])
@@ -49,11 +61,30 @@ def _compute_scene_bounds(objects: Iterable) -> tuple[tuple[float, float, float]
         max_v.z = max(max_v.z, omax[2])
 
     if not found:
-        return (0.0, 0.0, 0.0), 2.0
+        return _SceneBounds(
+            center=(0.0, 0.0, 0.0),
+            radius=2.0,
+            min_xyz=(-1.0, -1.0, -1.0),
+            max_xyz=(1.0, 1.0, 1.0),
+            ground_z=default_ground_z,
+        )
 
     center = (min_v + max_v) * 0.5
     radius = max((max_v - min_v).length * 0.5, 0.5)
-    return (float(center.x), float(center.y), float(center.z)), float(radius)
+    # Use minimum top_z of ground objects near zero or default_ground_z
+    gz = min(ground_top_zs) if ground_top_zs else default_ground_z
+    return _SceneBounds(
+        center=(float(center.x), float(center.y), float(center.z)),
+        radius=float(radius),
+        min_xyz=(float(min_v.x), float(min_v.y), float(min_v.z)),
+        max_xyz=(float(max_v.x), float(max_v.y), float(max_v.z)),
+        ground_z=gz,
+    )
+
+
+def _compute_scene_bounds(objects: Iterable) -> tuple[tuple[float, float, float], float]:
+    b = _compute_scene_bounds_detailed(objects)
+    return b.center, b.radius
 
 
 def _look_at(cam_obj, target_xyz: tuple[float, float, float]) -> None:
@@ -64,23 +95,40 @@ def _look_at(cam_obj, target_xyz: tuple[float, float, float]) -> None:
     cam_obj.rotation_euler = rot_quat.to_euler()
 
 
+def _eye_level_view(bounds: _SceneBounds) -> tuple[str, tuple[float, float, float], tuple[float, float, float], float]:
+    cx, cy, cz = bounds.center
+    min_x, min_y, _ = bounds.min_xyz
+    max_x, max_y, max_z = bounds.max_xyz
+    span_x = max(max_x - min_x, 2.0)
+    span_y = max(max_y - min_y, 2.0)
+
+    eye_z = bounds.ground_z + 1.7
+    # Position camera at pedestrian eye height looking down the street corridor into the scene
+    cam_x = cx - min(span_x * 0.08, 1.8)
+    cam_y = min_y - max(min(span_y * 0.22, 6.0), 2.5)
+    target_z = max(eye_z + 0.3, min(cz, bounds.ground_z + max(2.4, (max_z - bounds.ground_z) * 0.38)))
+    return ("eye_level", (cam_x, cam_y, eye_z), (cx, cy, target_z), 35.0)
+
+
 def _camera_views(
     mode: str,
-    center: tuple[float, float, float],
-    radius: float,
-) -> list[tuple[str, tuple[float, float, float]]]:
-    cx, cy, cz = center
-    dist = radius * 2.6
+    bounds: _SceneBounds,
+) -> list[tuple[str, tuple[float, float, float], tuple[float, float, float], float]]:
+    """Return list of (view_name, cam_pos, target_xyz, lens_mm)."""
+    cx, cy, cz = bounds.center
+    dist = bounds.radius * 2.6
 
     if mode == "hero_shot":
         ang = math.radians(38.0)
         return [
-            ("hero", (cx + dist * math.cos(ang), cy - dist * math.sin(ang), cz + dist * 0.55)),
+            ("hero", (cx + dist * math.cos(ang), cy - dist * math.sin(ang), cz + dist * 0.55), bounds.center, 45.0),
         ]
     if mode == "top_down":
         return [
-            ("top_down", (cx, cy - 0.01, cz + dist * 1.45)),
+            ("top_down", (cx, cy - 0.01, cz + dist * 1.45), bounds.center, 45.0),
         ]
+    if mode == "eye_level":
+        return [_eye_level_view(bounds)]
     if mode == "orbit_4view":
         views = []
         for idx, deg in enumerate((35.0, 125.0, 215.0, 305.0)):
@@ -89,29 +137,54 @@ def _camera_views(
                 (
                     f"orbit_{idx + 1}",
                     (cx + dist * math.cos(rad), cy + dist * math.sin(rad), cz + dist * 0.5),
+                    bounds.center,
+                    45.0,
                 )
             )
         return views
+    if mode == "street_showcase":
+        rad1 = math.radians(35.0)
+        rad2 = math.radians(215.0)
+        return [
+            ("top_down", (cx, cy - 0.01, cz + dist * 1.45), bounds.center, 45.0),
+            _eye_level_view(bounds),
+            ("orbit_1", (cx + dist * math.cos(rad1), cy + dist * math.sin(rad1), cz + dist * 0.5), bounds.center, 45.0),
+            ("orbit_2", (cx + dist * math.cos(rad2), cy + dist * math.sin(rad2), cz + dist * 0.5), bounds.center, 45.0),
+        ]
     raise ValueError(f"Unsupported render_inspect mode {mode!r}; expected one of {sorted(INSPECT_MODES)}")
+
+
+def _normalize_modes(mode: str | Sequence[str]) -> list[str]:
+    if isinstance(mode, str):
+        modes = [mode]
+    else:
+        modes = [str(m) for m in mode]
+    if not modes:
+        raise ValueError("render_inspect requires at least one mode")
+    for m in modes:
+        if m not in INSPECT_MODES:
+            raise ValueError(f"Unsupported render_inspect mode: {m!r}; expected one of {sorted(INSPECT_MODES)}")
+    return modes
 
 
 def render_inspect(
     output_dir: str | Path,
     *,
-    mode: str = "hero_shot",
+    mode: str | Sequence[str] = "hero_shot",
     engine: str = "BLENDER_WORKBENCH",
     resolution: tuple[int, int] = (384, 384),
     samples: int = 16,
     use_denoising: bool = False,
     target_collection=None,
+    ground_z: float = 0.0,
     bpy_mod=None,
 ) -> RenderInspectResult:
     """Render kernel-controlled inspection views of the active scene or collection."""
     if bpy_mod is None:
         import bpy as bpy_mod  # type: ignore
 
-    if mode not in INSPECT_MODES:
-        raise ValueError(f"Unsupported render_inspect mode: {mode!r}")
+    modes = _normalize_modes(mode)
+    mode_label = "+".join(modes)
 
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -124,7 +197,7 @@ def render_inspect(
     prev_use_compositing = bool(scene.render.use_compositing)
 
     objs_scope = list(target_collection.all_objects) if target_collection is not None else list(scene.objects)
-    center, radius = _compute_scene_bounds(objs_scope)
+    bounds = _compute_scene_bounds_detailed(objs_scope, default_ground_z=ground_z)
 
     hidden_prev: list[tuple[object, bool]] = []
     for obj in scene.objects:
@@ -134,7 +207,7 @@ def render_inspect(
 
     cam_data = bpy_mod.data.cameras.new("__omniforge_inspect_cam")
     cam_data.lens = 45.0
-    cam_data.clip_end = max(1000.0, radius * 20.0)
+    cam_data.clip_end = max(1000.0, bounds.radius * 20.0)
     cam_obj = bpy_mod.data.objects.new("__omniforge_inspect_cam", cam_data)
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
@@ -162,13 +235,15 @@ def render_inspect(
         scene.render.use_compositing = False
         with muted_file_output_nodes(scene, bpy_mod=bpy_mod) as muted_nodes:
             muted_count = len(muted_nodes)
-            for view_name, cam_pos in _camera_views(mode, center, radius):
-                cam_obj.location = cam_pos
-                _look_at(cam_obj, center)
-                img_path = out_dir / f"inspect_{mode}_{view_name}.png"
-                scene.render.filepath = str(img_path)
-                bpy_mod.ops.render.render(write_still=True)
-                rendered_paths.append(img_path)
+            for m in modes:
+                for view_name, cam_pos, target_xyz, lens_mm in _camera_views(m, bounds):
+                    cam_data.lens = lens_mm
+                    cam_obj.location = cam_pos
+                    _look_at(cam_obj, target_xyz)
+                    img_path = out_dir / f"inspect_{m}_{view_name}.png"
+                    scene.render.filepath = str(img_path)
+                    bpy_mod.ops.render.render(write_still=True)
+                    rendered_paths.append(img_path)
     finally:
         scene.camera = prev_cam
         scene.render.engine = prev_engine
@@ -186,7 +261,7 @@ def render_inspect(
         purge_orphans(bpy_mod=bpy_mod)
 
     return RenderInspectResult(
-        mode=mode,
+        mode=mode_label,
         engine=engine,
         image_paths=tuple(rendered_paths),
         muted_output_nodes=muted_count,

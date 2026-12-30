@@ -47,12 +47,13 @@ class StepSpec:
     params: dict[str, Any] = field(default_factory=dict)
     depends_on: tuple[str, ...] = ()
     seed: int = 0
-    render_inspect_mode: str | None = None
+    render_inspect_mode: str | tuple[str, ...] | None = None
     render_engine: str = "BLENDER_WORKBENCH"
     render_resolution: tuple[int, int] = (384, 384)
     estimated_scene_mib: float = 0.0
     required_table_keys: tuple[str, ...] = ()
     spatial_qa: SpatialQAConfig | None = None
+    printable_cad_override: bool = False
     task_goal: str = ""
 
 
@@ -326,7 +327,7 @@ class ForgeRunner:
                 qa_res = check_mesh_or_collection(
                     col,
                     socket=contract.output_socket,
-                    printable_cad=contract.printable_cad,
+                    printable_cad=bool(contract.printable_cad or step.printable_cad_override),
                     spatial_qa=step.spatial_qa,
                 )
                 last_qa = qa_res
