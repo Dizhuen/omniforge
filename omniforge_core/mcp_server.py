@@ -125,6 +125,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["workspace", "cartridge", "variants_table_path"],
         },
     },
+    {
+        "name": "omniforge_forge_pbr",
+        "description": "Synthesize seamless PBR maps (albedo/height/normal/roughness) and/or alpha foliage cutout PNG from a 2D image using pure numpy.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_path": {"type": "string", "description": "Path to source 2D PNG image"},
+                "output_dir": {"type": "string", "description": "Output directory for generated maps"},
+                "mode": {"type": "string", "enum": ["pbr", "alpha_cutout", "both"], "default": "pbr"},
+                "make_tileable": {"type": "boolean", "default": True},
+                "normal_strength": {"type": "number", "default": 2.0},
+                "roughness_range": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "default": [0.25, 0.85],
+                },
+                "invert_roughness": {"type": "boolean", "default": False},
+                "bg_color": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+                "threshold": {"type": "number", "default": 0.14},
+                "feather": {"type": "number", "default": 0.05},
+                "despill": {"type": "boolean", "default": True},
+            },
+            "required": ["image_path", "output_dir"],
+        },
+    },
 ]
 
 
@@ -179,6 +211,22 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             export_glb=bool(arguments.get("export_glb", True)),
             step_prefix=str(arguments.get("step_prefix", "batch")),
             render_engine=str(arguments.get("render_engine", "WORKBENCH")),
+        )
+    if name == "omniforge_forge_pbr":
+        rr = arguments.get("roughness_range", [0.25, 0.85])
+        bg = arguments.get("bg_color")
+        return cli.cmd_forge_pbr(
+            image_path=arguments["image_path"],
+            output_dir=arguments["output_dir"],
+            mode=str(arguments.get("mode", "pbr")),
+            make_tileable=bool(arguments.get("make_tileable", True)),
+            normal_strength=float(arguments.get("normal_strength", 2.0)),
+            roughness_range=(float(rr[0]), float(rr[1])),
+            invert_roughness=bool(arguments.get("invert_roughness", False)),
+            bg_color=(float(bg[0]), float(bg[1]), float(bg[2])) if bg is not None else None,
+            threshold=float(arguments.get("threshold", 0.14)),
+            feather=float(arguments.get("feather", 0.05)),
+            despill=bool(arguments.get("despill", True)),
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 

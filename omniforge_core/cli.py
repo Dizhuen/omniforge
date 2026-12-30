@@ -34,6 +34,7 @@ from .qa.vlm_critic import (
     write_vlm_verdict_file,
 )
 from .sandbox.job_manifest import read_job_manifest
+from .textures.forge import extract_alpha_cutout, synthesize_pbr_pack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LIBRARY_DIR = REPO_ROOT / "library"
@@ -476,6 +477,57 @@ def cmd_run_batch(
     )
 
 
+def cmd_forge_pbr(
+    image_path: str | Path,
+    output_dir: str | Path,
+    *,
+    mode: str = "pbr",
+    make_tileable: bool = True,
+    normal_strength: float = 2.0,
+    roughness_range: tuple[float, float] = (0.25, 0.85),
+    invert_roughness: bool = False,
+    bg_color: tuple[float, float, float] | None = None,
+    threshold: float = 0.14,
+    feather: float = 0.05,
+    despill: bool = True,
+) -> dict[str, Any]:
+    """Synthesize a seamless PBR pack and/or alpha cutout from a 2D image."""
+    mode_norm = str(mode).strip().lower()
+    if mode_norm not in ("pbr", "alpha_cutout", "both"):
+        raise ValueError(f"Unsupported forge-pbr mode {mode!r}; expected 'pbr', 'alpha_cutout', or 'both'")
+
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {
+        "ok": True,
+        "mode": mode_norm,
+        "source_image": str(Path(image_path).resolve()),
+        "output_dir": str(out_dir),
+    }
+    if mode_norm in ("pbr", "both"):
+        pack = synthesize_pbr_pack(
+            image_path,
+            out_dir,
+            make_tileable=bool(make_tileable),
+            normal_strength=float(normal_strength),
+            roughness_range=(float(roughness_range[0]), float(roughness_range[1])),
+            invert_roughness=bool(invert_roughness),
+        )
+        result["pbr_pack"] = pack.to_dict()
+    if mode_norm in ("alpha_cutout", "both"):
+        cutout_path = out_dir / "alpha_cutout.png"
+        cutout_metrics = extract_alpha_cutout(
+            image_path,
+            cutout_path,
+            bg_color=bg_color,
+            threshold=float(threshold),
+            feather=float(feather),
+            despill=bool(despill),
+        )
+        result["alpha_cutout"] = cutout_metrics
+    return result
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -539,6 +591,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--prefix", default="batch")
     p_batch.add_argument("--render-engine", default="WORKBENCH", choices=["WORKBENCH", "CYCLES", "BLENDER_WORKBENCH"])
 
+    p_pbr = sub.add_parser("forge-pbr", help="Synthesize seamless PBR maps and/or alpha cutout from a 2D image")
+    p_pbr.add_argument("--image", required=True)
+    p_pbr.add_argument("--out-dir", required=True)
+    p_pbr.add_argument("--mode", default="pbr", choices=["pbr", "alpha_cutout", "both"])
+    p_pbr.add_argument("--no-tileable", action="store_true")
+    p_pbr.add_argument("--normal-strength", type=float, default=2.0)
+    p_pbr.add_argument("--roughness-min", type=float, default=0.25)
+    p_pbr.add_argument("--roughness-max", type=float, default=0.85)
+    p_pbr.add_argument("--invert-roughness", action="store_true")
+    p_pbr.add_argument("--threshold", type=float, default=0.14)
+    p_pbr.add_argument("--feather", type=float, default=0.05)
+    p_pbr.add_argument("--no-despill", action="store_true")
+
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
     p_ext.add_argument("--repo-root", default=None)
@@ -601,6 +666,19 @@ def main(argv: list[str] | None = None) -> int:
                 export_glb=not bool(args.no_glb),
                 step_prefix=args.prefix,
                 render_engine=args.render_engine,
+            )
+        elif args.command == "forge-pbr":
+            res = cmd_forge_pbr(
+                args.image,
+                args.out_dir,
+                mode=args.mode,
+                make_tileable=not bool(args.no_tileable),
+                normal_strength=args.normal_strength,
+                roughness_range=(args.roughness_min, args.roughness_max),
+                invert_roughness=bool(args.invert_roughness),
+                threshold=args.threshold,
+                feather=args.feather,
+                despill=not bool(args.no_despill),
             )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
