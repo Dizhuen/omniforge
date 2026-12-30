@@ -346,6 +346,20 @@ class SceneDirector:
         self.phase_notes["BLUEPRINT"] = (
             f"project={updated_bp.project_id}, bom={len(updated_bp.bom)}, placements={len(updated_bp.placements)}"
         )
+        # Cascade invalidation: reset all downstream phases and clear stale BOM/export state
+        for downstream_phase in ("GREYBOX", "BOM_FACTORY", "ASSEMBLY", "FINAL_LOOKDEV"):
+            self.phase_statuses[downstream_phase] = "PENDING"
+            self.phase_notes.pop(downstream_phase, None)
+        self.bom_registry = {}
+        self._persist_bom_registry()
+        for stale_artifact in (
+            self.director_dir / "greybox.blend",
+            self.director_dir / "assembled.blend",
+            self.director_dir / "exports" / "final.blend",
+            self.director_dir / "exports" / "final.glb",
+            self.director_dir / "exports" / "sha256_manifest.json",
+        ):
+            stale_artifact.unlink(missing_ok=True)
         self._persist_state()
         return {
             "ok": True,
@@ -489,7 +503,7 @@ class SceneDirector:
         resolution: tuple[int, int] = (256, 256),
         samples: int = 16,
         size_tolerance_ratio: float = 0.35,
-        strict_size_check: bool = False,
+        strict_size_check: bool = True,
         python_executable: str | None = None,
         bpy_mod=None,
     ) -> dict[str, Any]:
@@ -742,6 +756,8 @@ class SceneDirector:
             for inst_obj in objs:
                 inst_obj.scale = (float(p.scale[0]), float(p.scale[1]), float(p.scale[2]))
                 inst_obj["bom_archetype_id"] = p.archetype_id
+                if p.ground_support:
+                    inst_obj["forge_support"] = True
                 created_instances.append(inst_obj.name)
 
         _create_cameras_from_specs(bpy_mod, bp.cameras)
@@ -758,7 +774,7 @@ class SceneDirector:
             bpy_mod.context.view_layer.update()
 
         sqa = spatial_qa or SpatialQAConfig(
-            check_overlap=False,
+            check_overlap=True,
             check_internal_overlap=True,
             check_grounding=True,
             ground_z=0.0,
@@ -811,6 +827,21 @@ class SceneDirector:
     ) -> dict[str, Any]:
         self._require_phase_passed("ASSEMBLY", "finalize_director_scene")
         bp = self._ensure_blueprint_loaded()
+
+        for img_str, expected_sha in bp.style_bible.reference_sha256.items():
+            ref_path = Path(img_str)
+            if not ref_path.is_absolute():
+                ref_path = (self.workspace_dir / img_str).resolve()
+            if not ref_path.is_file():
+                raise DirectorGateError(
+                    f"Style Bible reference image missing: {img_str!r} (resolved: {ref_path})"
+                )
+            actual_sha = _sha256_file(ref_path)
+            if actual_sha != str(expected_sha).strip().lower():
+                raise DirectorGateError(
+                    f"Style Bible reference SHA-256 mismatch for {img_str!r}: "
+                    f"expected {expected_sha!r}, got {actual_sha!r}."
+                )
 
         assembled_blend = self.director_dir / "assembled.blend"
         if not assembled_blend.is_file():

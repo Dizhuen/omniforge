@@ -251,12 +251,16 @@ def validate_blueprint(blueprint: SceneBlueprint) -> None:
             raise ValueError(f"Duplicate camera name in SceneBlueprint: {cam.name!r}")
         cam_names.add(cam.name)
 
+    if not blueprint.bom:
+        raise ValueError("SceneBlueprint.bom must contain at least one BOMAssetSpec")
     bom_ids: set[str] = set()
     for item in blueprint.bom:
         if item.archetype_id in bom_ids:
             raise ValueError(f"Duplicate archetype_id in BOM: {item.archetype_id!r}")
         bom_ids.add(item.archetype_id)
 
+    if not blueprint.placements:
+        raise ValueError("SceneBlueprint.placements must contain at least one PlacementSpec")
     instance_ids: set[str] = set()
     for p in blueprint.placements:
         if p.instance_id in instance_ids:

@@ -352,3 +352,57 @@ def test_extract_alpha_cutout_despill_reduces_halo_by_70_percent(tmp_path: Path)
     reduction = (dist_no - dist_yes) / max(dist_no, 1e-6)
     print(f"[DESPILL_METRIC] edge_px={int(np.sum(edge_mask))}, dist_no={dist_no:.4f}, dist_yes={dist_yes:.4f}, reduction={reduction * 100:.2f}%")
     assert reduction >= 0.70, f"Despill halo reduction {reduction * 100:.2f}% < 70%"
+
+
+def test_extract_alpha_cutout_despill_strict_defaults_1_5px_and_4px_aa(tmp_path: Path):
+    """Strictly on default threshold=0.14, feather=0.05, despill must cut halo by >=75% for both 1.5px and 4px AA."""
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    dist = np.sqrt((xx - size * 0.5) ** 2 + (yy - size * 0.5) ** 2)
+
+    fg_rgb = np.array([0.10, 0.62, 0.16], dtype=np.float32)
+    bg_rgb = np.array([1.00, 1.00, 1.00], dtype=np.float32)
+
+    for aa_width in (1.5, 4.0):
+        cov = np.clip((38.0 - dist) / aa_width, 0.0, 1.0).astype(np.float32)
+        rgb = cov[:, :, None] * fg_rgb[None, None, :] + (1.0 - cov[:, :, None]) * bg_rgb[None, None, :]
+        rgba = np.concatenate([rgb, np.ones((size, size, 1), dtype=np.float32)], axis=-1)
+        src_png = write_png_rgba(tmp_path / f"aa_{aa_width}.png", rgba)
+
+        out_no = tmp_path / f"cut_no_{aa_width}.png"
+        out_yes = tmp_path / f"cut_yes_{aa_width}.png"
+
+        # Strictly default threshold=0.14 and feather=0.05
+        extract_alpha_cutout(src_png, out_no, bg_color=(1.0, 1.0, 1.0), despill=False)
+        extract_alpha_cutout(src_png, out_yes, bg_color=(1.0, 1.0, 1.0), despill=True)
+
+        arr_no = read_png_rgba(out_no)
+        arr_yes = read_png_rgba(out_yes)
+        alpha = arr_yes[:, :, 3]
+
+        band_all = (alpha > 0.05) & (alpha < 0.95)
+        band_hi = (alpha >= 0.50) & (alpha < 0.95)
+        assert int(np.sum(band_all)) > 10, f"Too few edge pixels for aa={aa_width}"
+        assert int(np.sum(band_hi)) > 5, f"Too few high-alpha edge pixels for aa={aa_width}"
+
+        dist_all_no = float(np.mean(np.linalg.norm(arr_no[band_all, :3] - fg_rgb[None, :], axis=-1)))
+        dist_all_yes = float(np.mean(np.linalg.norm(arr_yes[band_all, :3] - fg_rgb[None, :], axis=-1)))
+        red_all = (dist_all_no - dist_all_yes) / max(dist_all_no, 1e-6)
+
+        dist_hi_no = float(np.mean(np.linalg.norm(arr_no[band_hi, :3] - fg_rgb[None, :], axis=-1)))
+        dist_hi_yes = float(np.mean(np.linalg.norm(arr_yes[band_hi, :3] - fg_rgb[None, :], axis=-1)))
+        red_hi = (dist_hi_no - dist_hi_yes) / max(dist_hi_no, 1e-6)
+
+        center_mask = (alpha == 1.0) & (cov == 1.0)
+        assert int(np.sum(center_mask)) > 100
+        center_diff = float(np.mean(np.abs(arr_yes[center_mask, :3] - arr_no[center_mask, :3])))
+
+        print(
+            f"[DESPILL_DEFAULT] aa={aa_width}px "
+            f"all_px={int(np.sum(band_all))} red_all={red_all * 100:.2f}% "
+            f"hi_px={int(np.sum(band_hi))} red_hi={red_hi * 100:.2f}% "
+            f"center_diff={center_diff:.6f}"
+        )
+        assert red_all >= 0.75, f"aa={aa_width}px: 0.05<alpha<0.95 reduction {red_all * 100:.2f}% < 75%"
+        assert red_hi >= 0.75, f"aa={aa_width}px: 0.50<=alpha<0.95 reduction {red_hi * 100:.2f}% < 75%"
+        assert center_diff < 0.01, f"aa={aa_width}px: pure center distorted (mean_abs_diff={center_diff:.6f})"

@@ -527,13 +527,13 @@ def extract_alpha_cutout(
     alpha[dist >= hi] = 1.0
 
     if despill:
-        opaque_mask = alpha >= 0.98
-        if not np.any(opaque_mask):
-            opaque_mask = alpha >= 0.95
-        if np.any(opaque_mask):
-            # Prefer strictly interior opaque pixels (eroded 2px) so dilation does not seed from fringe pixels
-            seed_mask = opaque_mask.copy()
-            for _ in range(2):
+        core_mask = alpha >= 0.98
+        if not np.any(core_mask):
+            core_mask = alpha >= 0.95
+        if np.any(core_mask):
+            # Erode core_mask up to 4px (stopping before empty) so dilation seeds strictly from clean interior FG
+            seed_mask = core_mask.copy()
+            for _ in range(4):
                 eroded = seed_mask.copy()
                 for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                     shifted = np.roll(np.roll(seed_mask, dy, axis=0), dx, axis=1)
@@ -551,21 +551,9 @@ def extract_alpha_cutout(
                 else:
                     break
 
-            dilated_fg = _dilate_foreground_rgb(rgb, seed_mask, passes=10)
-            edge_mask = (alpha > 0.0) & (alpha < 0.98)
-            transparent_mask = alpha <= 0.01
-
-            unmatted = np.clip(
-                (rgb - (1.0 - alpha[:, :, None]) * detected_bg[None, None, :])
-                / np.maximum(alpha[:, :, None], 0.25),
-                0.0,
-                1.0,
-            )
-            # Below 0.85 alpha use dilated foreground cleanly; smoothly blend into unmatted over [0.85, 0.98]
-            w_unmat = np.clip((alpha - 0.85) / (0.98 - 0.85), 0.0, 1.0)[:, :, None]
-            decontaminated = (1.0 - w_unmat) * dilated_fg + w_unmat * unmatted
-            rgb[edge_mask] = np.clip(decontaminated[edge_mask], 0.0, 1.0)
-            rgb[transparent_mask] = np.clip(dilated_fg[transparent_mask], 0.0, 1.0)
+            dilated_fg = _dilate_foreground_rgb(rgb, seed_mask, passes=14)
+            replace_mask = alpha < 0.98
+            rgb[replace_mask] = np.clip(dilated_fg[replace_mask], 0.0, 1.0)
 
     out_rgba = np.concatenate([rgb, alpha[:, :, None]], axis=-1).astype(np.float32)
     out_path = write_png_rgba(output_png_path, out_rgba)

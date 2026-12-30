@@ -579,3 +579,411 @@ def test_director_cli_and_mcp_subprocess(tmp_path: Path):
     assert init_body["ok"] is True and init_body["status"] == "PASSED"
     stat_body = json.loads(resps[3]["result"]["content"][0]["text"])
     assert stat_body["ok"] is True and stat_body["phase_statuses"]["BLUEPRINT"] == "PASSED"
+
+
+def _write_box_cartridge(cart_dir: Path, cid: str, size_xyz: tuple[float, float, float], color=(0.45, 0.52, 0.60, 1.0)) -> None:
+    cart_dir.mkdir(parents=True, exist_ok=True)
+    (cart_dir / "cartridge.json").write_text(
+        json.dumps(
+            {
+                "id": cid,
+                "entrypoint": "cartridge.py:build",
+                "inputs": {},
+                "output_socket": "collection",
+                "description": f"Build box {cid} of size {size_xyz}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    sx, sy, sz = float(size_xyz[0]), float(size_xyz[1]), float(size_xyz[2])
+    r, g, b, a = (float(c) for c in color)
+    (cart_dir / "cartridge.py").write_text(
+        f"""from __future__ import annotations
+import bpy
+import bmesh
+
+def build(ctx, params):
+    col = ctx.collection
+    mat = bpy.data.materials.new(name="{cid}_Mat")
+    mat.diffuse_color = ({r}, {g}, {b}, {a})
+    bsdf = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = ({r}, {g}, {b}, {a})
+    bsdf.inputs["Roughness"].default_value = 0.65
+
+    mesh = bpy.data.meshes.new("{cid}_Mesh")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    for v in bm.verts:
+        v.co.x *= {sx}
+        v.co.y *= {sy}
+        v.co.z = (v.co.z + 0.5) * {sz}
+    bm.to_mesh(mesh)
+    bm.free()
+
+    obj = bpy.data.objects.new("{cid}_Obj", mesh)
+    obj.data.materials.append(mat)
+    obj["forge_role"] = "render_primary"
+    col.objects.link(obj)
+    return {{"size": [{sx}, {sy}, {sz}]}}
+""",
+        encoding="utf-8",
+    )
+
+
+def test_director_cli_greybox_subprocess_sha256_gate(tmp_path: Path):
+    """Live subprocess test: director-greybox rejects wrong image_sha256 and passes with valid image_sha256."""
+    style_png = write_png_rgba(tmp_path / "style.png", np.full((64, 64, 4), [0.6, 0.55, 0.48, 1.0], dtype=np.float32))
+    bp = _make_mini_street_blueprint(style_png)
+    bp_json = save_blueprint(bp, tmp_path / "bp.json")
+    ws = tmp_path / "ws_cli_gb"
+
+    p_init = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "omniforge_core.cli",
+            "director-init",
+            "--workspace",
+            str(ws),
+            "--blueprint-json",
+            str(bp_json),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p_init.returncode == 0, f"director-init failed: {p_init.stderr}\n{p_init.stdout}"
+
+    # (b) Fail-closed rejection when verdict has wrong image_sha256
+    wrong_verdict_path = tmp_path / "wrong_verdict.json"
+    write_vlm_verdict_file(
+        wrong_verdict_path,
+        step_id="greybox_gate",
+        verdict_json={
+            "passed": True,
+            "severity": "ok",
+            "summary": "Forged stale verdict",
+            "issues": [],
+            "score": 9.5,
+        },
+        image_sha256="0" * 64,
+    )
+    p_bad = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "omniforge_core.cli",
+            "director-greybox",
+            "--workspace",
+            str(ws),
+            "--vlm-verdict",
+            str(wrong_verdict_path),
+            "--render-engine",
+            "WORKBENCH",
+            "--resolution",
+            "128",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert p_bad.returncode != 0, f"Expected non-zero exit for wrong image_sha256, got 0: {p_bad.stdout}"
+    bad_data = json.loads(p_bad.stdout)
+    assert bad_data["ok"] is False
+    assert bad_data["status"] == "FAILED"
+    assert bad_data["verdict_passed"] is False
+    assert "Stale VLM verdict rejected" in bad_data["verdict_summary"]
+
+    sheet_path = Path(bad_data["sheet_path"])
+    assert sheet_path.is_file()
+
+    # (a) Valid verdict with real image_sha256 of rendered greybox_sheet.png -> PASS
+    real_sha = compute_images_sha256([sheet_path])
+    good_verdict_path = tmp_path / "good_verdict.json"
+    write_vlm_verdict_file(
+        good_verdict_path,
+        step_id="greybox_gate",
+        verdict_json={
+            "passed": True,
+            "severity": "ok",
+            "summary": "Verified greybox sheet matches blueprint",
+            "issues": [],
+            "score": 9.0,
+        },
+        image_sha256=real_sha,
+    )
+    p_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "omniforge_core.cli",
+            "director-greybox",
+            "--workspace",
+            str(ws),
+            "--vlm-verdict",
+            str(good_verdict_path),
+            "--render-engine",
+            "WORKBENCH",
+            "--resolution",
+            "128",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert p_ok.returncode == 0, f"director-greybox valid verdict failed: {p_ok.stderr}\n{p_ok.stdout}"
+    ok_data = json.loads(p_ok.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["status"] == "PASSED"
+    assert ok_data["verdict_passed"] is True
+
+
+def test_blueprint_rejects_empty_bom_and_empty_placements():
+    cam = CameraSpec(name="MainCam", location=(0.0, -8.0, 4.0), target=(0.0, 0.0, 1.0))
+    bom_item = BOMAssetSpec(archetype_id="BoxA", name="Box A", tier="hero", target_size_xyz=(1.0, 1.0, 1.0))
+    placement = PlacementSpec(instance_id="box_1", archetype_id="BoxA", location=(0.0, 0.0, 0.0))
+
+    with pytest.raises(ValueError, match="bom"):
+        SceneBlueprint(
+            project_id="empty_bom",
+            description="invalid",
+            bounds_xy=(10.0, 10.0),
+            style_bible=StyleBible(),
+            cameras=(cam,),
+            bom=(),
+            placements=(placement,),
+        )
+
+    with pytest.raises(ValueError, match="placements"):
+        SceneBlueprint(
+            project_id="empty_placements",
+            description="invalid",
+            bounds_xy=(10.0, 10.0),
+            style_bible=StyleBible(),
+            cameras=(cam,),
+            bom=(bom_item,),
+            placements=(),
+        )
+
+
+def test_assemble_from_bom_default_overlap_check_catches_clipping(tmp_path: Path):
+    cam = CameraSpec(name="Cam", location=(0.0, -10.0, 4.0), target=(0.0, 0.0, 1.0))
+    bp = SceneBlueprint(
+        project_id="overlap_test",
+        description="Two overlapping boxes",
+        bounds_xy=(20.0, 20.0),
+        style_bible=StyleBible(),
+        cameras=(cam,),
+        bom=(BOMAssetSpec(archetype_id="Crate", name="Crate", tier="hero", target_size_xyz=(2.0, 2.0, 2.0)),),
+        placements=(
+            PlacementSpec(instance_id="crate_a", archetype_id="Crate", location=(0.0, 0.0, 0.0)),
+            PlacementSpec(instance_id="crate_b", archetype_id="Crate", location=(0.5, 0.0, 0.0)),
+        ),
+    )
+    ws = tmp_path / "ws_overlap"
+    director = SceneDirector(ws)
+    critic = _make_auto_pass_file_critic(ws / "verdicts")
+    director.register_blueprint(bp)
+    assert director.build_greybox(vlm_critic=critic, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+
+    plan_cart = tmp_path / "plan_crate"
+    box_cart = tmp_path / "box_crate"
+    _write_plan_cartridge(plan_cart, "plan_crate")
+    _write_box_cartridge(box_cart, "build_crate", (2.0, 2.0, 2.0))
+
+    r_bom = director.build_bom_asset(
+        "Crate",
+        {"PLAN_BUDGET": [StepSpec(step_id="p", cartridge_dir=plan_cart)], "BLOCKOUT": [StepSpec(step_id="b", cartridge_dir=box_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )
+    assert r_bom["ok"] is True
+
+    # Default assemble_from_bom must have check_overlap=True and catch clipping
+    r_asm = director.assemble_from_bom(bpy_mod=bpy)
+    assert r_asm["ok"] is False
+    assert r_asm["status"] == "FAILED"
+    assert any("clipping" in err for err in r_asm["errors"]), f"Expected clipping error, got {r_asm['errors']}"
+
+
+def test_assemble_from_bom_ground_support_pass_and_floating_fail(tmp_path: Path):
+    cam = CameraSpec(name="Cam", location=(0.0, -12.0, 5.0), target=(0.0, 0.0, 1.0))
+    bom = (
+        BOMAssetSpec(archetype_id="Platform", name="Platform", tier="midground", target_size_xyz=(6.0, 6.0, 1.0)),
+        BOMAssetSpec(archetype_id="Crate", name="Crate", tier="hero", target_size_xyz=(1.0, 1.0, 1.0)),
+    )
+    plan_plat = tmp_path / "plan_plat"
+    plan_crate = tmp_path / "plan_crate"
+    plat_cart = tmp_path / "cart_plat"
+    crate_cart = tmp_path / "cart_crate"
+    _write_plan_cartridge(plan_plat, "plan_plat")
+    _write_plan_cartridge(plan_crate, "plan_crate")
+    _write_box_cartridge(plat_cart, "build_plat", (6.0, 6.0, 1.0), color=(0.5, 0.5, 0.5, 1.0))
+    _write_box_cartridge(crate_cart, "build_crate", (1.0, 1.0, 1.0), color=(0.8, 0.4, 0.2, 1.0))
+
+    # Case 1: Crate standing on top of Platform(ground_support=True) at z=1.0 -> PASS
+    bp_pass = SceneBlueprint(
+        project_id="support_pass",
+        description="Crate grounded on support platform",
+        bounds_xy=(20.0, 20.0),
+        style_bible=StyleBible(),
+        cameras=(cam,),
+        bom=bom,
+        placements=(
+            PlacementSpec(instance_id="platform_0", archetype_id="Platform", location=(0.0, 0.0, 0.0), ground_support=True),
+            PlacementSpec(instance_id="crate_on_plat", archetype_id="Crate", location=(0.0, 0.0, 1.0), ground_support=False),
+        ),
+    )
+    ws_pass = tmp_path / "ws_support_pass"
+    d_pass = SceneDirector(ws_pass)
+    c_pass = _make_auto_pass_file_critic(ws_pass / "verdicts")
+    d_pass.register_blueprint(bp_pass)
+    assert d_pass.build_greybox(vlm_critic=c_pass, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+    assert d_pass.build_bom_asset(
+        "Platform",
+        {"PLAN_BUDGET": [StepSpec(step_id="pp", cartridge_dir=plan_plat)], "BLOCKOUT": [StepSpec(step_id="bp", cartridge_dir=plat_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+    assert d_pass.build_bom_asset(
+        "Crate",
+        {"PLAN_BUDGET": [StepSpec(step_id="pc", cartridge_dir=plan_crate)], "BLOCKOUT": [StepSpec(step_id="bc", cartridge_dir=crate_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+    res_pass = d_pass.assemble_from_bom(bpy_mod=bpy)
+    assert res_pass["ok"] is True, f"Expected grounded crate on support platform to PASS, got: {res_pass}"
+    assert bool(bpy.data.objects["platform_0"].get("forge_support", False)) is True
+
+    # Case 2: Crate floating above Platform(ground_support=True) at z=1.8 -> FAIL (floating)
+    bp_fail = SceneBlueprint(
+        project_id="support_fail",
+        description="Crate floating above support platform",
+        bounds_xy=(20.0, 20.0),
+        style_bible=StyleBible(),
+        cameras=(cam,),
+        bom=bom,
+        placements=(
+            PlacementSpec(instance_id="platform_0", archetype_id="Platform", location=(0.0, 0.0, 0.0), ground_support=True),
+            PlacementSpec(instance_id="crate_floating", archetype_id="Crate", location=(0.0, 0.0, 1.8), ground_support=False),
+        ),
+    )
+    ws_fail = tmp_path / "ws_support_fail"
+    d_fail = SceneDirector(ws_fail)
+    c_fail = _make_auto_pass_file_critic(ws_fail / "verdicts")
+    d_fail.register_blueprint(bp_fail)
+    assert d_fail.build_greybox(vlm_critic=c_fail, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+    assert d_fail.build_bom_asset(
+        "Platform",
+        {"PLAN_BUDGET": [StepSpec(step_id="pp", cartridge_dir=plan_plat)], "BLOCKOUT": [StepSpec(step_id="bp", cartridge_dir=plat_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+    assert d_fail.build_bom_asset(
+        "Crate",
+        {"PLAN_BUDGET": [StepSpec(step_id="pc", cartridge_dir=plan_crate)], "BLOCKOUT": [StepSpec(step_id="bc", cartridge_dir=crate_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+    res_fail = d_fail.assemble_from_bom(bpy_mod=bpy)
+    assert res_fail["ok"] is False
+    assert res_fail["status"] == "FAILED"
+    assert any("floating" in err for err in res_fail["errors"]), f"Expected floating error, got {res_fail['errors']}"
+
+
+def test_build_bom_asset_default_strict_size_check_rejects_oversized(tmp_path: Path):
+    cam = CameraSpec(name="Cam", location=(0.0, -8.0, 4.0), target=(0.0, 0.0, 1.0))
+    bp = SceneBlueprint(
+        project_id="size_check_test",
+        description="Oversized asset must fail default strict_size_check",
+        bounds_xy=(20.0, 20.0),
+        style_bible=StyleBible(),
+        cameras=(cam,),
+        bom=(BOMAssetSpec(archetype_id="SmallBox", name="Small Box", tier="hero", target_size_xyz=(1.0, 1.0, 1.0)),),
+        placements=(PlacementSpec(instance_id="small_1", archetype_id="SmallBox", location=(0.0, 0.0, 0.0)),),
+    )
+    ws = tmp_path / "ws_size"
+    director = SceneDirector(ws)
+    critic = _make_auto_pass_file_critic(ws / "verdicts")
+    director.register_blueprint(bp)
+    assert director.build_greybox(vlm_critic=critic, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+
+    plan_cart = tmp_path / "plan_small"
+    huge_cart = tmp_path / "cart_huge"
+    _write_plan_cartridge(plan_cart, "plan_small")
+    _write_box_cartridge(huge_cart, "build_huge", (3.0, 3.0, 3.0))
+
+    # Default strict_size_check=True must fail when actual size exceeds target_size_xyz beyond size_tolerance_ratio
+    res = director.build_bom_asset(
+        "SmallBox",
+        {"PLAN_BUDGET": [StepSpec(step_id="p", cartridge_dir=plan_cart)], "BLOCKOUT": [StepSpec(step_id="b", cartridge_dir=huge_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )
+    assert res["ok"] is False
+    assert res["status"] == "FAILED"
+    assert "Size mismatch" in res["reason"]
+    assert len(res["size_warnings"]) == 3
+
+
+def test_register_blueprint_cascade_invalidates_downstream_phases(tmp_path: Path):
+    style_png = write_png_rgba(tmp_path / "style.png", np.full((64, 64, 4), [0.8, 0.7, 0.5, 1.0], dtype=np.float32))
+    bp = _make_mini_street_blueprint(style_png)
+    ws = tmp_path / "ws_cascade"
+    director = SceneDirector(ws)
+    critic = _make_auto_pass_file_critic(ws / "verdicts")
+
+    director.register_blueprint(bp)
+    assert director.build_greybox(vlm_critic=critic, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+    assert director.phase_statuses["GREYBOX"] == "PASSED"
+
+    # Re-registering blueprint must cascade-invalidate GREYBOX..FINAL_LOOKDEV to PENDING
+    director.register_blueprint(bp)
+    assert director.phase_statuses["BLUEPRINT"] == "PASSED"
+    for ph in ("GREYBOX", "BOM_FACTORY", "ASSEMBLY", "FINAL_LOOKDEV"):
+        assert director.phase_statuses[ph] == "PENDING", f"Phase {ph} was not reset to PENDING"
+
+    # Persisted director_state.json must also reflect the reset
+    reloaded = SceneDirector(ws, resume=True)
+    for ph in ("GREYBOX", "BOM_FACTORY", "ASSEMBLY", "FINAL_LOOKDEV"):
+        assert reloaded.phase_statuses[ph] == "PENDING"
+
+    with pytest.raises(DirectorGateError, match="GREYBOX"):
+        director.build_bom_asset("HeroHouse", {}, bpy_mod=bpy)
+
+
+def test_finalize_director_scene_rejects_tampered_style_bible_reference(tmp_path: Path):
+    style_png = write_png_rgba(tmp_path / "style.png", np.full((64, 64, 4), [0.8, 0.7, 0.5, 1.0], dtype=np.float32))
+    cam = CameraSpec(name="Cam", location=(0.0, -8.0, 4.0), target=(0.0, 0.0, 1.0))
+    bp = SceneBlueprint(
+        project_id="tamper_test",
+        description="Tampered style bible image must block finalization",
+        bounds_xy=(20.0, 20.0),
+        style_bible=StyleBible(concept_images=(str(style_png),), lighting_mood="Warm sun"),
+        cameras=(cam,),
+        bom=(BOMAssetSpec(archetype_id="PropA", name="Prop A", tier="hero", target_size_xyz=(1.0, 1.0, 1.0)),),
+        placements=(PlacementSpec(instance_id="prop_1", archetype_id="PropA", location=(0.0, 0.0, 0.0)),),
+    )
+    ws = tmp_path / "ws_tamper"
+    director = SceneDirector(ws)
+    critic = _make_auto_pass_file_critic(ws / "verdicts")
+    director.register_blueprint(bp)
+    assert director.build_greybox(vlm_critic=critic, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+
+    plan_cart = tmp_path / "plan_a"
+    box_cart = tmp_path / "box_a"
+    _write_plan_cartridge(plan_cart, "plan_a")
+    _write_box_cartridge(box_cart, "box_a", (1.0, 1.0, 1.0))
+    assert director.build_bom_asset(
+        "PropA",
+        {"PLAN_BUDGET": [StepSpec(step_id="p", cartridge_dir=plan_cart)], "BLOCKOUT": [StepSpec(step_id="b", cartridge_dir=box_cart)]},
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+    assert director.assemble_from_bom(bpy_mod=bpy)["ok"] is True
+
+    # Tamper with concept image bytes on disk after register_blueprint()
+    write_png_rgba(style_png, np.full((64, 64, 4), [0.1, 0.2, 0.9, 1.0], dtype=np.float32))
+
+    with pytest.raises(DirectorGateError, match="SHA-256 mismatch"):
+        director.finalize_director_scene(bpy_mod=bpy)

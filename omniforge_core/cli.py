@@ -49,6 +49,15 @@ _ENGINE_ALIASES = {
 }
 
 
+def _normalize_engine(render_engine: str) -> str:
+    engine = _ENGINE_ALIASES.get(str(render_engine).upper())
+    if engine is None:
+        raise ValueError(
+            f"Unsupported render_engine {render_engine!r}; expected one of {sorted(_ENGINE_ALIASES)}"
+        )
+    return engine
+
+
 def _forge_dir(workspace: str | Path) -> Path:
     ws = Path(workspace).resolve()
     return ws if ws.name == ".forge" else (ws / ".forge")
@@ -627,20 +636,15 @@ def cmd_director_greybox(
 ) -> dict[str, Any]:
     """Build and inspect a Greybox layout scene from the registered SceneBlueprint."""
     from .director import SceneDirector
-    from .qa.vlm_critic import FileBackedVLMCritic, VLMCritiqueVerdict, parse_vlm_verdict_json
+    from .qa.vlm_critic import FileBackedVLMCritic
 
     director = SceneDirector(workspace, repo_root=repo_root, resume=True)
-    if vlm_verdict_path is not None:
-        vp = Path(vlm_verdict_path).resolve()
-        if vp.is_file():
-            raw_text = vp.read_text(encoding="utf-8")
-            def _static_critic(step_id: str, image_paths, task_goal: str) -> VLMCritiqueVerdict:
-                return parse_vlm_verdict_json(raw_text)
-            critic = _static_critic
-        else:
-            critic = FileBackedVLMCritic(vp, require_image_sha256=True)
-    else:
-        critic = FileBackedVLMCritic(director.director_dir / "vlm_verdicts", require_image_sha256=True)
+    verdict_target = (
+        Path(vlm_verdict_path).resolve()
+        if vlm_verdict_path is not None
+        else (director.director_dir / "vlm_verdicts")
+    )
+    critic = FileBackedVLMCritic(verdict_target, require_image_sha256=True)
 
     return director.build_greybox(
         vlm_critic=critic,
