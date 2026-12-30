@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Sequence
 
 from ..compat.compat_53 import purge_orphans, save_atomic_compressed_blend
+from .materials import deduplicate_materials
 
 
 def mark_collection_as_asset(
@@ -58,6 +59,7 @@ def _load_or_reuse_asset_collection(
         data_to.collections = [asset_collection_name]
 
     loaded_col = data_to.collections[0]
+    deduplicate_materials(bpy_mod=bpy_mod)
     return loaded_col
 
 

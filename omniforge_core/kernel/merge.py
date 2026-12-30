@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..compat.compat_53 import append_collection_from_blend, purge_orphans
+from .materials import deduplicate_materials
 
 
 @dataclass(frozen=True)
@@ -125,7 +126,9 @@ def merge_step_output(
 
     if getattr(bpy_mod.context, "view_layer", None) is not None:
         bpy_mod.context.view_layer.update()
-    purged = purge_orphans(bpy_mod=bpy_mod)
+
+    dedup_stats = deduplicate_materials(bpy_mod=bpy_mod)
+    purged = int(dedup_stats["purged_orphans"]) + purge_orphans(bpy_mod=bpy_mod)
 
     return MergeResult(
         step_id=step_id,

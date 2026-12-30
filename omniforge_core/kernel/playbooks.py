@@ -93,6 +93,7 @@ class StageGatePolicy:
             "spatial_qa": (
                 {
                     "check_overlap": self.spatial_qa.check_overlap,
+                    "check_internal_overlap": self.spatial_qa.check_internal_overlap,
                     "check_grounding": self.spatial_qa.check_grounding,
                     "check_materials": self.spatial_qa.check_materials,
                     "ground_z": self.spatial_qa.ground_z,
@@ -127,6 +128,7 @@ def _parse_spatial_qa(raw: dict[str, Any] | None) -> SpatialQAConfig | None:
     return SpatialQAConfig(
         check_overlap=bool(raw.get("check_overlap", False)),
         overlap_epsilon=float(raw.get("overlap_epsilon", 0.02)),
+        check_internal_overlap=bool(raw.get("check_internal_overlap", False)),
         check_grounding=bool(raw.get("check_grounding", False)),
         ground_z=float(raw.get("ground_z", 0.0)),
         ground_tolerance=float(raw.get("ground_tolerance", 0.15)),

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -25,7 +26,12 @@ from ..qa.checks import (
     check_mesh_or_collection,
 )
 from ..qa.contact_sheet import build_contact_sheet
-from ..qa.render_inspect import RenderInspectResult, render_inspect
+from ..qa.render_inspect import (
+    FinalRenderProfile,
+    RenderInspectResult,
+    apply_final_render_profile,
+    render_inspect,
+)
 from ..qa.vlm_critic import (
     VLMCriticFn,
     VLMCritiqueVerdict,
@@ -33,7 +39,9 @@ from ..qa.vlm_critic import (
     write_approval_gate,
 )
 from ..sandbox.worker import write_sha256_manifest
+from .bake_pbr import bake_procedural_materials_for_glb
 from .contracts import CartridgeContract, load_cartridge_contract
+from .materials import deduplicate_materials
 from .merge import remove_step_collection
 from .playbooks import PlaybookSpec, STAGE_ORDER, StageGatePolicy, build_default_playbook
 from .runner import ForgeRunner, StepExecutionReport, StepSpec
@@ -67,12 +75,20 @@ class StageExecutionRecord:
 def export_assembled_scene_glb(
     glb_path: str | Path,
     *,
+    bake_procedural_pbr: bool = False,
+    bake_resolution: int = 256,
+    bake_samples: int = 8,
     bpy_mod=None,
 ) -> Path:
     """Export the full currently assembled scene to .glb, excluding collision_proxy and helper objects.
 
-    Handles Collection-Instanced EMPTY objects by hiding non-render roles across all
-    bpy.data.objects (including inside instanced asset collections) and exporting with use_visible=True.
+    - Deduplicates identical `.001`-`.999` materials before export.
+    - When ``bake_procedural_pbr=True``, saves a temporary pre-bake snapshot, bakes procedural
+      materials (Noise/Voronoi/Brick/Wave/Musgrave) to packed DIFFUSE/ROUGHNESS maps for glTF,
+      exports `.glb`, and restores the pre-bake snapshot so the in-memory scene & `.blend` remain
+      completely untouched (non-destructive).
+    - Handles Collection-Instanced EMPTY objects by hiding non-render roles across all
+      bpy.data.objects (including inside instanced asset collections) and exporting with use_visible=True.
     """
     if bpy_mod is None:
         import bpy as bpy_mod  # type: ignore
@@ -80,28 +96,59 @@ def export_assembled_scene_glb(
     target = Path(glb_path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    hidden_prev: list[tuple[Any, bool, bool]] = []
-    for obj in list(bpy_mod.data.objects):
-        if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
-            hidden_prev.append((obj, bool(obj.hide_viewport), bool(obj.hide_render)))
-            obj.hide_viewport = True
-            obj.hide_render = True
+    deduplicate_materials(bpy_mod=bpy_mod)
 
-    try:
-        if getattr(bpy_mod.context, "view_layer", None) is not None:
-            bpy_mod.context.view_layer.update()
-        bpy_mod.ops.export_scene.gltf(
-            filepath=str(target),
-            export_format="GLB",
-            use_selection=False,
-            use_visible=True,
-        )
-    finally:
-        for obj, prev_vp, prev_ren in hidden_prev:
-            obj.hide_viewport = prev_vp
-            obj.hide_render = prev_ren
-        if getattr(bpy_mod.context, "view_layer", None) is not None:
-            bpy_mod.context.view_layer.update()
+    if bake_procedural_pbr:
+        with tempfile.TemporaryDirectory(prefix="omniforge_pre_bake_") as tmp_dir:
+            pre_bake_snap = save_atomic_compressed_blend(
+                Path(tmp_dir) / "pre_bake_snapshot.blend",
+                bpy_mod=bpy_mod,
+            )
+            try:
+                bake_procedural_materials_for_glb(
+                    bake_resolution=bake_resolution,
+                    samples=bake_samples,
+                    bpy_mod=bpy_mod,
+                )
+                for obj in list(bpy_mod.data.objects):
+                    if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+                        obj.hide_viewport = True
+                        obj.hide_render = True
+                if getattr(bpy_mod.context, "view_layer", None) is not None:
+                    bpy_mod.context.view_layer.update()
+                bpy_mod.ops.export_scene.gltf(
+                    filepath=str(target),
+                    export_format="GLB",
+                    use_selection=False,
+                    use_visible=True,
+                )
+            finally:
+                bpy_mod.ops.wm.open_mainfile(filepath=str(pre_bake_snap))
+                if getattr(bpy_mod.context, "view_layer", None) is not None:
+                    bpy_mod.context.view_layer.update()
+    else:
+        hidden_prev: list[tuple[Any, bool, bool]] = []
+        for obj in list(bpy_mod.data.objects):
+            if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+                hidden_prev.append((obj, bool(obj.hide_viewport), bool(obj.hide_render)))
+                obj.hide_viewport = True
+                obj.hide_render = True
+
+        try:
+            if getattr(bpy_mod.context, "view_layer", None) is not None:
+                bpy_mod.context.view_layer.update()
+            bpy_mod.ops.export_scene.gltf(
+                filepath=str(target),
+                export_format="GLB",
+                use_selection=False,
+                use_visible=True,
+            )
+        finally:
+            for obj, prev_vp, prev_ren in hidden_prev:
+                obj.hide_viewport = prev_vp
+                obj.hide_render = prev_ren
+            if getattr(bpy_mod.context, "view_layer", None) is not None:
+                bpy_mod.context.view_layer.update()
 
     if not target.is_file() or target.stat().st_size <= 0:
         raise RuntimeError(f"Assembled scene GLB export failed or produced empty file: {target}")
@@ -280,6 +327,9 @@ def _merge_spatial_qa(policy_sqa: SpatialQAConfig | None, step_sqa: SpatialQACon
     return SpatialQAConfig(
         check_overlap=bool(policy_sqa.check_overlap or step_sqa.check_overlap),
         overlap_epsilon=min(float(policy_sqa.overlap_epsilon), float(step_sqa.overlap_epsilon)),
+        check_internal_overlap=bool(
+            policy_sqa.check_internal_overlap or step_sqa.check_internal_overlap
+        ),
         check_grounding=bool(policy_sqa.check_grounding or step_sqa.check_grounding),
         ground_z=effective_gz,
         ground_tolerance=min(float(policy_sqa.ground_tolerance), float(step_sqa.ground_tolerance)),
@@ -384,6 +434,10 @@ class StageGateMachine:
         export_scene_glb_path: str | Path | None = None,
         clear_previous_stage_collections: bool = False,
         emit_approval_gate: bool | None = None,
+        final_render_profile: FinalRenderProfile | None = None,
+        bake_procedural_pbr: bool = False,
+        bake_resolution: int = 256,
+        bake_samples: int = 8,
     ) -> StageExecutionRecord:
         """Execute one Stage-Gate stage with pre-worker tool-gating and post-step anti-slop checks."""
         # 1. Enforce sequential stage ordering (blocks skipping stages)
@@ -597,10 +651,18 @@ class StageGateMachine:
         sha256_manifest_path: Path | None = None
 
         if stage == "POLISH_EXPORT" and bpy_mod is not None:
+            if final_render_profile is not None:
+                apply_final_render_profile(bpy_mod.context.scene, final_render_profile)
             if save_final_blend_path is not None:
                 saved_blend_path = save_atomic_compressed_blend(save_final_blend_path, bpy_mod=bpy_mod)
             if export_scene_glb_path is not None:
-                exported_glb_path = export_assembled_scene_glb(export_scene_glb_path, bpy_mod=bpy_mod)
+                exported_glb_path = export_assembled_scene_glb(
+                    export_scene_glb_path,
+                    bake_procedural_pbr=bake_procedural_pbr,
+                    bake_resolution=bake_resolution,
+                    bake_samples=bake_samples,
+                    bpy_mod=bpy_mod,
+                )
 
         contact_sheet_path: Path | None = None
         approval_gate_path: Path | None = None

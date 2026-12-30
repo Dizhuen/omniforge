@@ -28,6 +28,42 @@ class RenderInspectResult:
     contact_sheet_path: Path | None = None
     added_fallback_light: bool = False
 
+@dataclass(frozen=True)
+class FinalRenderProfile:
+    """Production render profile applied to a scene before saving the final .blend."""
+
+    engine: str = "CYCLES"
+    resolution: tuple[int, int] = (1024, 680)
+    samples: int = 64
+    use_denoising: bool = True
+    denoising_input_passes: str = "RGB_ALBEDO_NORMAL"
+    use_adaptive_sampling: bool = True
+    view_transform: str = "AgX"
+    look: str = "AgX - Medium High Contrast"
+    exposure: float = 0.0
+
+
+def apply_final_render_profile(scene, profile: FinalRenderProfile) -> None:
+    """Apply FinalRenderProfile settings cleanly onto a Blender 5.3.1 scene."""
+    configure_render_engine(
+        scene,
+        engine=profile.engine,
+        samples=profile.samples,
+        use_denoising=profile.use_denoising,
+        force_cpu=True,
+        resolution_x=profile.resolution[0],
+        resolution_y=profile.resolution[1],
+    )
+    if profile.engine == "CYCLES" and hasattr(scene, "cycles"):
+        if hasattr(scene.cycles, "use_adaptive_sampling"):
+            scene.cycles.use_adaptive_sampling = bool(profile.use_adaptive_sampling)
+        if hasattr(scene.cycles, "denoising_input_passes"):
+            scene.cycles.denoising_input_passes = str(profile.denoising_input_passes)
+    if hasattr(scene, "view_settings"):
+        scene.view_settings.view_transform = str(profile.view_transform)
+        scene.view_settings.look = str(profile.look)
+        scene.view_settings.exposure = float(profile.exposure)
+
 
 @dataclass(frozen=True)
 class _SceneBounds:
@@ -266,7 +302,26 @@ def render_inspect(
     prev_cam = scene.camera
     prev_filepath = scene.render.filepath
     prev_res = (scene.render.resolution_x, scene.render.resolution_y)
+    prev_res_pct = int(scene.render.resolution_percentage)
     prev_use_compositing = bool(scene.render.use_compositing)
+    has_cycles = hasattr(scene, "cycles")
+    prev_cycles_device = getattr(scene.cycles, "device", None) if has_cycles else None
+    prev_cycles_samples = int(getattr(scene.cycles, "samples", 16)) if has_cycles else None
+    prev_cycles_denoise = (
+        bool(getattr(scene.cycles, "use_denoising", False))
+        if has_cycles and hasattr(scene.cycles, "use_denoising")
+        else None
+    )
+    prev_cycles_adaptive = (
+        bool(getattr(scene.cycles, "use_adaptive_sampling", True))
+        if has_cycles and hasattr(scene.cycles, "use_adaptive_sampling")
+        else None
+    )
+    prev_cycles_denoise_passes = (
+        str(getattr(scene.cycles, "denoising_input_passes", "RGB_ALBEDO_NORMAL"))
+        if has_cycles and hasattr(scene.cycles, "denoising_input_passes")
+        else None
+    )
 
     objs_scope = list(target_collection.all_objects) if target_collection is not None else list(scene.objects)
     bounds = _compute_scene_bounds_detailed(objs_scope, default_ground_z=ground_z)
@@ -329,7 +384,19 @@ def render_inspect(
         scene.render.engine = prev_engine
         scene.render.filepath = prev_filepath
         scene.render.resolution_x, scene.render.resolution_y = prev_res
+        scene.render.resolution_percentage = prev_res_pct
         scene.render.use_compositing = prev_use_compositing
+        if has_cycles:
+            if prev_cycles_device is not None:
+                scene.cycles.device = prev_cycles_device
+            if prev_cycles_samples is not None:
+                scene.cycles.samples = prev_cycles_samples
+            if prev_cycles_denoise is not None and hasattr(scene.cycles, "use_denoising"):
+                scene.cycles.use_denoising = prev_cycles_denoise
+            if prev_cycles_adaptive is not None and hasattr(scene.cycles, "use_adaptive_sampling"):
+                scene.cycles.use_adaptive_sampling = prev_cycles_adaptive
+            if prev_cycles_denoise_passes is not None and hasattr(scene.cycles, "denoising_input_passes"):
+                scene.cycles.denoising_input_passes = prev_cycles_denoise_passes
 
         for obj, was_hidden in hidden_prev:
             obj.hide_render = was_hidden

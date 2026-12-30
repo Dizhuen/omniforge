@@ -28,6 +28,7 @@ class SpatialQAConfig:
 
     check_overlap: bool = False
     overlap_epsilon: float = 0.02
+    check_internal_overlap: bool = False
     check_grounding: bool = False
     ground_z: float = 0.0
     ground_tolerance: float = 0.15
@@ -100,11 +101,15 @@ def _expand_aabb_for_object(
     return False
 
 
-def compute_object_world_aabb(obj) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+def compute_object_world_aabb(
+    obj,
+    *,
+    parent_matrix=None,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
     """Compute world-space AABB for a MESH or a Collection-Instanced EMPTY."""
     min_co = [math.inf, math.inf, math.inf]
     max_co = [-math.inf, -math.inf, -math.inf]
-    if not _expand_aabb_for_object(obj, None, min_co, max_co, depth=0):
+    if not _expand_aabb_for_object(obj, parent_matrix, min_co, max_co, depth=0):
         return None
     if any(not math.isfinite(c) for c in min_co + max_co):
         return None
@@ -144,6 +149,186 @@ def _iter_referenced_meshes_with_matrix(obj, parent_matrix=None, depth: int = 0)
         inst_mat = _instance_world_matrix(world_mat, obj.instance_collection)
         for child in obj.instance_collection.all_objects:
             yield from _iter_referenced_meshes_with_matrix(child, inst_mat, depth=depth + 1)
+
+
+def _iter_support_meshes_with_matrix(
+    obj,
+    parent_matrix=None,
+    *,
+    inherited_support: bool = False,
+    depth: int = 0,
+):
+    """Yield (mesh, world_matrix) for all objects tagged forge_ground=True or forge_support=True,
+    including those nested inside EMPTY Collection Instances.
+    """
+    if depth > 8:
+        return
+    if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+        return
+    is_support = inherited_support or bool(obj.get("forge_ground", False)) or bool(obj.get("forge_support", False))
+    world_mat = parent_matrix @ obj.matrix_world if parent_matrix is not None else obj.matrix_world
+    if obj.type == "MESH" and obj.data is not None:
+        if is_support:
+            yield obj.data, world_mat
+    elif obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+        inst_mat = _instance_world_matrix(world_mat, obj.instance_collection)
+        for child in obj.instance_collection.all_objects:
+            yield from _iter_support_meshes_with_matrix(
+                child,
+                inst_mat,
+                inherited_support=is_support,
+                depth=depth + 1,
+            )
+
+
+def _build_support_bvh(objects: list[Any]):
+    """Build a world-space BVHTree over triangulated forge_ground / forge_support surfaces."""
+    from mathutils.bvhtree import BVHTree  # type: ignore
+
+    verts: list[tuple[float, float, float]] = []
+    tris: list[tuple[int, int, int]] = []
+
+    for obj in objects:
+        for mesh, world_mat in _iter_support_meshes_with_matrix(obj):
+            if len(mesh.vertices) == 0 or len(mesh.polygons) == 0:
+                continue
+            base_idx = len(verts)
+            for v in mesh.vertices:
+                wco = world_mat @ v.co
+                verts.append((float(wco.x), float(wco.y), float(wco.z)))
+            for poly in mesh.polygons:
+                pverts = poly.vertices
+                if len(pverts) < 3:
+                    continue
+                v0 = base_idx + int(pverts[0])
+                for k in range(1, len(pverts) - 1):
+                    tris.append((v0, base_idx + int(pverts[k]), base_idx + int(pverts[k + 1])))
+
+    if not verts or not tris:
+        return None
+    return BVHTree.FromPolygons(verts, tris)
+
+
+def _raycast_support_z(
+    bvh,
+    omin: tuple[float, float, float],
+    omax: tuple[float, float, float],
+    default_ground_z: float,
+) -> float:
+    """Cast 5 downward rays (center + 4 bottom corners from min_z + 0.05) against support BVH."""
+    if bvh is None:
+        return default_ground_z
+
+    from mathutils import Vector  # type: ignore
+
+    min_x, min_y, min_z = omin
+    max_x, max_y, _ = omax
+    cx = (min_x + max_x) * 0.5
+    cy = (min_y + max_y) * 0.5
+    z_start = min_z + 0.05
+
+    inset_x = min(1e-4, (max_x - min_x) * 0.01)
+    inset_y = min(1e-4, (max_y - min_y) * 0.01)
+    x0, x1 = min_x + inset_x, max_x - inset_x
+    y0, y1 = min_y + inset_y, max_y - inset_y
+
+    origins = (
+        Vector((cx, cy, z_start)),
+        Vector((x0, y0, z_start)),
+        Vector((x1, y0, z_start)),
+        Vector((x0, y1, z_start)),
+        Vector((x1, y1, z_start)),
+    )
+    direction = Vector((0.0, 0.0, -1.0))
+
+    hit_zs: list[float] = []
+    for origin in origins:
+        hit_loc, _normal, _index, _dist = bvh.ray_cast(origin, direction)
+        if hit_loc is not None:
+            hit_zs.append(float(hit_loc.z))
+
+    return max(hit_zs) if hit_zs else default_ground_z
+
+
+def _is_internal_overlap_excluded(obj) -> bool:
+    """Return True if a child object inside a Collection Instance is exempt from internal overlap."""
+    if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+        return True
+    if bool(obj.get("forge_ground", False)) or bool(obj.get("forge_support", False)):
+        return True
+    if bool(obj.get("forge_structural_joint", False)) or bool(obj.get("forge_ignore_overlap", False)):
+        return True
+    return False
+
+
+def _check_instance_internal_overlaps(
+    inst_obj,
+    parent_matrix,
+    eps: float,
+    errors: list[str],
+    defects: list[dict[str, Any]],
+    *,
+    instance_path: str = "",
+    depth: int = 0,
+) -> None:
+    """Recursively check pairwise 3D AABB overlaps between children inside an EMPTY Collection Instance."""
+    if depth > 8:
+        return
+    if inst_obj.type != "EMPTY" or inst_obj.instance_type != "COLLECTION" or inst_obj.instance_collection is None:
+        return
+
+    world_mat = parent_matrix @ inst_obj.matrix_world if parent_matrix is not None else inst_obj.matrix_world
+    inst_mat = _instance_world_matrix(world_mat, inst_obj.instance_collection)
+    label = f"{instance_path}::{inst_obj.name}" if instance_path else inst_obj.name
+
+    child_aabbs: list[tuple[Any, tuple[tuple[float, float, float], tuple[float, float, float]]]] = []
+    nested_instances: list[Any] = []
+
+    for child in list(inst_obj.instance_collection.all_objects):
+        if child.type == "EMPTY" and child.instance_type == "COLLECTION" and child.instance_collection is not None:
+            if child.get("forge_role", "render_primary") not in ("collision_proxy", "helper"):
+                nested_instances.append(child)
+        if _is_internal_overlap_excluded(child):
+            continue
+        if child.type == "MESH" or (
+            child.type == "EMPTY" and child.instance_type == "COLLECTION" and child.instance_collection is not None
+        ):
+            aabb = compute_object_world_aabb(child, parent_matrix=inst_mat)
+            if aabb is not None:
+                child_aabbs.append((child, aabb))
+
+    for i in range(len(child_aabbs)):
+        ca, (amin, amax) = child_aabbs[i]
+        for j in range(i + 1, len(child_aabbs)):
+            cb, (bmin, bmax) = child_aabbs[j]
+            dx = min(amax[0], bmax[0]) - max(amin[0], bmin[0])
+            dy = min(amax[1], bmax[1]) - max(amin[1], bmin[1])
+            dz = min(amax[2], bmax[2]) - max(amin[2], bmin[2])
+            if dx > eps and dy > eps and dz > eps:
+                msg = (
+                    f"internal_clipping: inside instance {label!r}, objects {ca.name!r} and {cb.name!r} overlap "
+                    f"(dx={dx:.3f}m, dy={dy:.3f}m, dz={dz:.3f}m)"
+                )
+                errors.append(msg)
+                defects.append(
+                    {
+                        "code": "internal_clipping",
+                        "instance": label,
+                        "objects": [ca.name, cb.name],
+                        "overlap_m": [round(dx, 4), round(dy, 4), round(dz, 4)],
+                    }
+                )
+
+    for nested in nested_instances:
+        _check_instance_internal_overlaps(
+            nested,
+            inst_mat,
+            eps,
+            errors,
+            defects,
+            instance_path=label,
+            depth=depth + 1,
+        )
 
 
 def _check_mesh_data(
@@ -318,7 +503,9 @@ def check_mesh_or_collection(
     if spatial_qa is not None:
         non_ground = [
             o for o in objects
-            if o.name in world_aabbs and not bool(o.get("forge_ground", False))
+            if o.name in world_aabbs
+            and not bool(o.get("forge_ground", False))
+            and not bool(o.get("forge_ignore_overlap", False))
         ]
 
         if spatial_qa.check_overlap:
@@ -346,21 +533,58 @@ def check_mesh_or_collection(
                             }
                         )
 
+        if spatial_qa.check_internal_overlap:
+            eps = float(spatial_qa.overlap_epsilon)
+            for inst_obj in inst_objs:
+                if inst_obj.get("forge_role", "render_primary") != "render_primary":
+                    continue
+                _check_instance_internal_overlaps(inst_obj, None, eps, errors, defects)
+
         if spatial_qa.check_grounding:
             gz = float(spatial_qa.ground_z)
             tol = float(spatial_qa.ground_tolerance)
             pen = float(spatial_qa.max_penetration)
-            for o in non_ground:
-                omin, _ = world_aabbs[o.name]
+            support_bvh = _build_support_bvh(objects)
+            grounding_targets = [
+                o for o in objects
+                if o.name in world_aabbs
+                and not bool(o.get("forge_ground", False))
+                and not bool(o.get("forge_support", False))
+                and not bool(o.get("forge_wall_mounted", False))
+                and not bool(o.get("forge_ceiling_mounted", False))
+            ]
+            for o in grounding_targets:
+                omin, omax = world_aabbs[o.name]
                 zmin = omin[2]
-                if zmin > gz + tol:
-                    msg = f"floating: object {o.name!r} min_z={zmin:.3f}m > ground_z+{tol:.3f}m"
+                support_z = _raycast_support_z(support_bvh, omin, omax, gz)
+                if zmin > support_z + tol:
+                    msg = (
+                        f"floating: object {o.name!r} min_z={zmin:.3f}m > "
+                        f"support_z({support_z:.3f}m)+{tol:.3f}m"
+                    )
                     errors.append(msg)
-                    defects.append({"code": "floating", "object": o.name, "min_z": zmin})
-                elif zmin < gz - pen:
-                    msg = f"sunken: object {o.name!r} min_z={zmin:.3f}m < ground_z-{pen:.3f}m"
+                    defects.append(
+                        {
+                            "code": "floating",
+                            "object": o.name,
+                            "min_z": zmin,
+                            "support_z": round(support_z, 5),
+                        }
+                    )
+                elif zmin < support_z - pen:
+                    msg = (
+                        f"sunken: object {o.name!r} min_z={zmin:.3f}m < "
+                        f"support_z({support_z:.3f}m)-{pen:.3f}m"
+                    )
                     errors.append(msg)
-                    defects.append({"code": "sunken", "object": o.name, "min_z": zmin})
+                    defects.append(
+                        {
+                            "code": "sunken",
+                            "object": o.name,
+                            "min_z": zmin,
+                            "support_z": round(support_z, 5),
+                        }
+                    )
 
         if spatial_qa.check_materials:
             checked_meshes = set()
