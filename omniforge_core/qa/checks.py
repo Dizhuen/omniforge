@@ -214,18 +214,19 @@ def _raycast_support_z(
     omin: tuple[float, float, float],
     omax: tuple[float, float, float],
     default_ground_z: float,
+    max_penetration: float = 0.25,
 ) -> float:
-    """Cast 5 downward rays (center + 4 bottom corners from min_z + 0.05) against support BVH."""
+    """Cast 5 downward rays (center + 4 bottom corners) from above the base against support BVH."""
     if bvh is None:
         return default_ground_z
 
     from mathutils import Vector  # type: ignore
 
     min_x, min_y, min_z = omin
-    max_x, max_y, _ = omax
+    max_x, max_y, max_z = omax
     cx = (min_x + max_x) * 0.5
     cy = (min_y + max_y) * 0.5
-    z_start = min_z + 0.05
+    z_start = max(max_z - 1e-4, min_z + max(float(max_penetration), 0.25) + 0.25)
 
     inset_x = min(1e-4, (max_x - min_x) * 0.01)
     inset_y = min(1e-4, (max_y - min_y) * 0.01)
@@ -556,7 +557,7 @@ def check_mesh_or_collection(
             for o in grounding_targets:
                 omin, omax = world_aabbs[o.name]
                 zmin = omin[2]
-                support_z = _raycast_support_z(support_bvh, omin, omax, gz)
+                support_z = _raycast_support_z(support_bvh, omin, omax, gz, max_penetration=pen)
                 if zmin > support_z + tol:
                     msg = (
                         f"floating: object {o.name!r} min_z={zmin:.3f}m > "

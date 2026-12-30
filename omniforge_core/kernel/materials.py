@@ -39,16 +39,24 @@ def _round_value(val: Any) -> Any:
     return tuple(out)
 
 
-def _socket_signature(sock) -> tuple[Any, ...]:
-    """Capture a node input socket's name, link state, and unlinked default value."""
+def _socket_index(sockets, sock) -> int:
+    """Return the deterministic 0-based index of a socket in a node's inputs/outputs."""
+    for idx, candidate in enumerate(sockets):
+        if candidate == sock:
+            return idx
+    return -1
+
+
+def _socket_signature(idx: int, sock) -> tuple[Any, ...]:
+    """Capture a node input socket's index, name, link state, and unlinked default value."""
     is_linked = bool(getattr(sock, "is_linked", False))
     if is_linked:
-        return (sock.name, True, None)
+        return (idx, sock.name, True, None)
     default_val = _round_value(getattr(sock, "default_value", None)) if hasattr(sock, "default_value") else None
-    return (sock.name, False, default_val)
+    return (idx, sock.name, False, default_val)
 
 
-def _node_signature(node) -> tuple[Any, ...]:
+def _node_signature(node, visited_trees: frozenset[int] = frozenset()) -> tuple[Any, ...]:
     """Build a structural signature for a single shader node (ignoring node.name)."""
     bl_id = str(getattr(node, "bl_idname", ""))
     extra: list[Any] = []
@@ -76,6 +84,29 @@ def _node_signature(node) -> tuple[Any, ...]:
                 for e in ramp.elements
             )
             extra.append(("ramp", str(ramp.color_mode), str(ramp.interpolation), elems))
+    elif bl_id in ("ShaderNodeValue", "ShaderNodeRGB"):
+        outputs = getattr(node, "outputs", ())
+        if len(outputs) > 0 and hasattr(outputs[0], "default_value"):
+            extra.append(("output0_default", _round_value(outputs[0].default_value)))
+        else:
+            extra.append(("output0_default", None))
+    elif bl_id == "ShaderNodeGroup":
+        sub_tree = getattr(node, "node_tree", None)
+        if sub_tree is None:
+            extra.append(("node_tree", None))
+        else:
+            sub_base, _ = _strip_numeric_suffix(str(getattr(sub_tree, "name", "")))
+            sub_ptr = sub_tree.as_pointer() if hasattr(sub_tree, "as_pointer") else id(sub_tree)
+            if sub_ptr in visited_trees:
+                extra.append(("node_tree_cycle", sub_base))
+            else:
+                extra.append(
+                    (
+                        "node_tree",
+                        sub_base,
+                        _node_tree_signature(sub_tree, visited_trees | {sub_ptr}),
+                    )
+                )
     else:
         for attr in (
             "distribution",
@@ -93,19 +124,100 @@ def _node_signature(node) -> tuple[Any, ...]:
             "vector_type",
             "space",
             "color_space",
+            "use_clamp",
         ):
             if hasattr(node, attr):
                 extra.append((attr, str(getattr(node, attr))))
 
-    inputs_sig = tuple(_socket_signature(inp) for inp in getattr(node, "inputs", ()))
+    inputs_sig = tuple(_socket_signature(idx, inp) for idx, inp in enumerate(getattr(node, "inputs", ())))
     return (bl_id, tuple(extra), inputs_sig)
+
+
+def _node_tree_signature(nt, visited_trees: frozenset[int] = frozenset()) -> tuple[Any, ...]:
+    """Compute a deterministic canonical-ID graph signature for a Blender shader node tree.
+
+    Uses iterative Weisfeiler-Leman neighborhood refinement so each node receives a
+    deterministic canonical rank based on its intrinsic signature and link topology,
+    independent of ``node.name`` and node creation order, while distinguishing distinct
+    instances of the same ``bl_idname`` and detecting swapped links.
+    """
+    nodes = list(nt.nodes)
+    links = list(nt.links)
+
+    node_ptrs: list[int] = []
+    base_sigs: dict[int, tuple[Any, ...]] = {}
+    for n in nodes:
+        ptr = n.as_pointer() if hasattr(n, "as_pointer") else id(n)
+        node_ptrs.append(ptr)
+        base_sigs[ptr] = _node_signature(n, visited_trees)
+
+    incoming: dict[int, list[tuple[int, int, str, int, str]]] = {p: [] for p in node_ptrs}
+    outgoing: dict[int, list[tuple[int, str, int, int, str]]] = {p: [] for p in node_ptrs}
+    raw_links: list[tuple[int, int, str, int, int, str]] = []
+
+    for lnk in links:
+        fn = lnk.from_node
+        tn = lnk.to_node
+        fptr = fn.as_pointer() if hasattr(fn, "as_pointer") else id(fn)
+        tptr = tn.as_pointer() if hasattr(tn, "as_pointer") else id(tn)
+        fs_idx = _socket_index(getattr(fn, "outputs", ()), lnk.from_socket)
+        ts_idx = _socket_index(getattr(tn, "inputs", ()), lnk.to_socket)
+        fs_name = str(lnk.from_socket.name)
+        ts_name = str(lnk.to_socket.name)
+        raw_links.append((fptr, fs_idx, fs_name, tptr, ts_idx, ts_name))
+        if tptr in incoming:
+            incoming[tptr].append((fptr, fs_idx, fs_name, ts_idx, ts_name))
+        if fptr in outgoing:
+            outgoing[fptr].append((fs_idx, fs_name, tptr, ts_idx, ts_name))
+
+    # Initial rank compression from base_sigs (order-independent, pointer-independent)
+    unique_base = sorted(set(base_sigs.values()))
+    base_to_rank = {sig: idx for idx, sig in enumerate(unique_base)}
+    ranks: dict[int, int] = {p: base_to_rank[base_sigs[p]] for p in node_ptrs}
+
+    # Iterative canonical refinement across graph topology
+    max_rounds = min(len(node_ptrs), 8)
+    for _ in range(max_rounds):
+        refined: dict[int, tuple[Any, ...]] = {}
+        for p in node_ptrs:
+            in_sig = tuple(
+                sorted((ranks.get(src, -1), fs_i, fs_n, ts_i, ts_n) for (src, fs_i, fs_n, ts_i, ts_n) in incoming[p])
+            )
+            out_sig = tuple(
+                sorted((fs_i, fs_n, ranks.get(dst, -1), ts_i, ts_n) for (fs_i, fs_n, dst, ts_i, ts_n) in outgoing[p])
+            )
+            refined[p] = (ranks[p], in_sig, out_sig)
+
+        unique_refined = sorted(set(refined.values()))
+        ref_to_rank = {sig: idx for idx, sig in enumerate(unique_refined)}
+        new_ranks = {p: ref_to_rank[refined[p]] for p in node_ptrs}
+        if len(unique_refined) == len(set(ranks.values())) and new_ranks == ranks:
+            break
+        ranks = new_ranks
+
+    canonical_nodes = tuple(sorted((ranks[p], base_sigs[p]) for p in node_ptrs))
+    canonical_links = tuple(
+        sorted(
+            (
+                ranks.get(fptr, -1),
+                fs_idx,
+                fs_name,
+                ranks.get(tptr, -1),
+                ts_idx,
+                ts_name,
+            )
+            for (fptr, fs_idx, fs_name, tptr, ts_idx, ts_name) in raw_links
+        )
+    )
+    return (len(nodes), len(links), canonical_nodes, canonical_links)
 
 
 def material_structural_signature(mat) -> tuple[Any, ...]:
     """Compute a deterministic structural signature for a Blender material.
 
-    Compares node types, link count & topology, Principled BSDF & shader node scalar/color
-    inputs, ColorRamp stops, and TEX_IMAGE image names/dimensions/colorspace.
+    Compares canonical node IDs, link count & topology, Principled BSDF & shader node
+    scalar/color inputs, Value/RGB generator outputs, ShaderNodeGroup node trees,
+    ColorRamp stops, and TEX_IMAGE image names/dimensions/colorspace.
     Never sets mat.use_nodes = True (Blender 5.3.1 DeprecationWarning-free).
     """
     nt = getattr(mat, "node_tree", None)
@@ -117,22 +229,11 @@ def material_structural_signature(mat) -> tuple[Any, ...]:
             round(float(getattr(mat, "roughness", 0.0)), 4),
         )
 
-    node_sigs = sorted(_node_signature(n) for n in nt.nodes)
-    link_sigs = sorted(
-        (
-            str(lnk.from_node.bl_idname),
-            str(lnk.from_socket.name),
-            str(lnk.to_node.bl_idname),
-            str(lnk.to_socket.name),
-        )
-        for lnk in nt.links
-    )
+    nt_ptr = nt.as_pointer() if hasattr(nt, "as_pointer") else id(nt)
+    tree_sig = _node_tree_signature(nt, frozenset({nt_ptr}))
     return (
         "node_tree",
-        len(nt.nodes),
-        len(nt.links),
-        tuple(node_sigs),
-        tuple(link_sigs),
+        tree_sig,
         bool(getattr(mat, "use_backface_culling", False)),
     )
 

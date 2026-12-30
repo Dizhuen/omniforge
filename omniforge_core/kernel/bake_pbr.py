@@ -1,4 +1,4 @@
-"""Non-destructive Cycles CPU procedural PBR baker for glTF/GLB export in Blender 5.3.1."""
+"""Non-destructive Cycles procedural PBR baker for glTF/GLB export in Blender 5.3.1."""
 
 from __future__ import annotations
 
@@ -152,6 +152,118 @@ def _switch_material_to_baked_pbr(
     nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
 
 
+def _assign_baked_material_to_object(orig_obj, orig_mat, target_mat, *, shared_mesh: bool) -> None:
+    """Replace orig_mat with target_mat on orig_obj (OBJECT-linked if mesh data is shared)."""
+    for slot in orig_obj.material_slots:
+        if slot.material == orig_mat:
+            if shared_mesh:
+                slot.link = "OBJECT"
+                slot.material = target_mat
+            else:
+                slot.material = target_mat
+
+
+def _bake_single_object_material(
+    bpy_mod,
+    scene,
+    view_layer,
+    *,
+    orig_obj,
+    target_mat,
+    bake_label: str,
+    res: int,
+) -> None:
+    """Bake DIFFUSE + ROUGHNESS for target_mat on a proxy copy of orig_obj preserving matrix_world."""
+    temp_obj = bpy_mod.data.objects.new(f"__omniforge_bake_proxy_{bake_label}", orig_obj.data)
+    temp_obj.matrix_world = orig_obj.matrix_world.copy()
+    scene.collection.objects.link(temp_obj)
+    try:
+        # Mirror any OBJECT-linked material slots onto temp_obj so Cycles sees target_mat
+        for idx, src_slot in enumerate(orig_obj.material_slots):
+            if idx < len(temp_obj.material_slots):
+                dst_slot = temp_obj.material_slots[idx]
+                dst_slot.link = src_slot.link
+                dst_slot.material = src_slot.material
+
+        for o in scene.objects:
+            o.select_set(False)
+        temp_obj.hide_viewport = False
+        temp_obj.hide_render = False
+        temp_obj.select_set(True)
+        view_layer.objects.active = temp_obj
+        view_layer.update()
+
+        nt = target_mat.node_tree
+        principled = _find_principled_node(nt)
+        metallic_inp = principled.inputs.get("Metallic") if principled is not None else None
+        ior_inp = principled.inputs.get("IOR") if principled is not None else None
+        alpha_inp = principled.inputs.get("Alpha") if principled is not None else None
+
+        saved_metallic = (
+            float(metallic_inp.default_value)
+            if metallic_inp is not None and not metallic_inp.is_linked
+            else 0.0
+        )
+        saved_ior = (
+            float(ior_inp.default_value)
+            if ior_inp is not None and not ior_inp.is_linked
+            else 1.5
+        )
+        saved_alpha = (
+            float(alpha_inp.default_value)
+            if alpha_inp is not None and not alpha_inp.is_linked
+            else 1.0
+        )
+
+        diffuse_img = bpy_mod.data.images.new(
+            f"__bake_{bake_label}_basecolor",
+            width=res,
+            height=res,
+            alpha=False,
+        )
+        rough_img = bpy_mod.data.images.new(
+            f"__bake_{bake_label}_roughness",
+            width=res,
+            height=res,
+            alpha=False,
+        )
+        if hasattr(rough_img, "colorspace_settings"):
+            rough_img.colorspace_settings.name = "Non-Color"
+
+        bake_node = nt.nodes.new("ShaderNodeTexImage")
+        bake_node.name = "__omniforge_bake_target"
+        for n in nt.nodes:
+            n.select = False
+        bake_node.select = True
+        nt.nodes.active = bake_node
+
+        # 1. Bake DIFFUSE color-only (temporarily zero Metallic if non-zero so metals don't bake black)
+        if metallic_inp is not None and not metallic_inp.is_linked and saved_metallic > 0.0:
+            metallic_inp.default_value = 0.0
+        bake_node.image = diffuse_img
+        bpy_mod.ops.object.bake(type="DIFFUSE")
+        if metallic_inp is not None and not metallic_inp.is_linked and saved_metallic > 0.0:
+            metallic_inp.default_value = saved_metallic
+
+        # 2. Bake ROUGHNESS
+        bake_node.image = rough_img
+        bpy_mod.ops.object.bake(type="ROUGHNESS")
+
+        diffuse_img.pack()
+        rough_img.pack()
+
+        _switch_material_to_baked_pbr(
+            target_mat,
+            diffuse_img,
+            rough_img,
+            metallic_val=saved_metallic,
+            ior_val=saved_ior,
+            alpha_val=saved_alpha,
+        )
+    finally:
+        bpy_mod.data.objects.remove(temp_obj, do_unlink=True)
+
+
 def bake_procedural_materials_for_glb(
     bake_resolution: int = 256,
     samples: int = 8,
@@ -159,9 +271,9 @@ def bake_procedural_materials_for_glb(
 ) -> dict[str, Any]:
     """Bake procedural materials (Noise/Voronoi/Brick/Wave/Musgrave) into packed DIFFUSE + ROUGHNESS maps.
 
-    Intended to be called on a temporary export snapshot (e.g. inside ``export_assembled_scene_glb``)
-    so the primary ``.blend`` retains original procedural shaders while the exported ``.glb`` gets
-    real glTF-compatible PBR image textures.
+    Guarantees that every mesh object sharing a procedural material gets a valid non-overlapping
+    UV layer and is baked with its own ``matrix_world`` (creating per-mesh baked material copies
+    when 2+ objects share a procedural material so world/object coordinates stay accurate).
     """
     if bpy_mod is None:
         import bpy as bpy_mod  # type: ignore
@@ -171,16 +283,28 @@ def bake_procedural_materials_for_glb(
     scene = bpy_mod.context.scene
     view_layer = bpy_mod.context.view_layer
 
-    # Discover (material, mesh) pairs needing procedural bake
-    mat_to_mesh: dict[str, tuple[Any, Any]] = {}
-    for mesh in list(bpy_mod.data.meshes):
+    # Discover all (material -> [mesh_objects]) pairs needing procedural bake
+    mat_to_objs: dict[str, tuple[Any, list[Any]]] = {}
+    mesh_user_counts: dict[str, int] = {}
+    for obj in list(bpy_mod.data.objects):
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        mesh = obj.data
         if len(mesh.vertices) == 0 or len(mesh.polygons) == 0:
             continue
-        for mat in mesh.materials:
-            if mat is not None and mat.name not in mat_to_mesh and material_needs_procedural_bake(mat):
-                mat_to_mesh[mat.name] = (mat, mesh)
+        mesh_user_counts[mesh.name] = mesh_user_counts.get(mesh.name, 0) + 1
+        seen_for_obj: set[str] = set()
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or mat.name in seen_for_obj:
+                continue
+            if material_needs_procedural_bake(mat):
+                seen_for_obj.add(mat.name)
+                if mat.name not in mat_to_objs:
+                    mat_to_objs[mat.name] = (mat, [])
+                mat_to_objs[mat.name][1].append(obj)
 
-    if not mat_to_mesh:
+    if not mat_to_objs:
         return {"baked_materials": [], "uv_created_meshes": [], "resolution": res, "samples": spp}
 
     # Save scene & selection state
@@ -197,6 +321,7 @@ def bake_procedural_materials_for_glb(
 
     baked_materials: list[str] = []
     uv_created_meshes: list[str] = []
+    uv_checked_meshes: set[str] = set()
 
     try:
         scene.render.engine = "CYCLES"
@@ -210,93 +335,49 @@ def bake_procedural_materials_for_glb(
         scene.render.bake.use_pass_color = True
         scene.render.bake.margin = 4
 
-        for mat_name, (mat, mesh) in mat_to_mesh.items():
-            if ensure_non_overlapping_uv_layer(mesh):
-                uv_created_meshes.append(mesh.name)
+        for mat_name, (orig_mat, objs) in mat_to_objs.items():
+            # Guarantee UV layer on EVERY mesh using this procedural material
+            for orig_obj in objs:
+                mesh = orig_obj.data
+                if mesh.name not in uv_checked_meshes:
+                    uv_checked_meshes.add(mesh.name)
+                    if ensure_non_overlapping_uv_layer(mesh):
+                        uv_created_meshes.append(mesh.name)
 
-            # Create a temporary proxy object linked directly to scene.collection so baking works
-            # even when the mesh lives only inside a Collection Instance.
-            temp_obj = bpy_mod.data.objects.new(f"__omniforge_bake_proxy_{mat_name}", mesh)
-            scene.collection.objects.link(temp_obj)
-            try:
-                for o in scene.objects:
-                    o.select_set(False)
-                temp_obj.hide_viewport = False
-                temp_obj.hide_render = False
-                temp_obj.select_set(True)
-                view_layer.objects.active = temp_obj
-                view_layer.update()
-
-                nt = mat.node_tree
-                principled = _find_principled_node(nt)
-                metallic_inp = principled.inputs.get("Metallic") if principled is not None else None
-                ior_inp = principled.inputs.get("IOR") if principled is not None else None
-                alpha_inp = principled.inputs.get("Alpha") if principled is not None else None
-
-                saved_metallic = (
-                    float(metallic_inp.default_value)
-                    if metallic_inp is not None and not metallic_inp.is_linked
-                    else 0.0
-                )
-                saved_ior = (
-                    float(ior_inp.default_value)
-                    if ior_inp is not None and not ior_inp.is_linked
-                    else 1.5
-                )
-                saved_alpha = (
-                    float(alpha_inp.default_value)
-                    if alpha_inp is not None and not alpha_inp.is_linked
-                    else 1.0
-                )
-
-                diffuse_img = bpy_mod.data.images.new(
-                    f"__bake_{mat_name}_basecolor",
-                    width=res,
-                    height=res,
-                    alpha=False,
-                )
-                rough_img = bpy_mod.data.images.new(
-                    f"__bake_{mat_name}_roughness",
-                    width=res,
-                    height=res,
-                    alpha=False,
-                )
-                if hasattr(rough_img, "colorspace_settings"):
-                    rough_img.colorspace_settings.name = "Non-Color"
-
-                bake_node = nt.nodes.new("ShaderNodeTexImage")
-                bake_node.name = "__omniforge_bake_target"
-                for n in nt.nodes:
-                    n.select = False
-                bake_node.select = True
-                nt.nodes.active = bake_node
-
-                # 1. Bake DIFFUSE color-only (temporarily zero Metallic if non-zero so metals don't bake black)
-                if metallic_inp is not None and not metallic_inp.is_linked and saved_metallic > 0.0:
-                    metallic_inp.default_value = 0.0
-                bake_node.image = diffuse_img
-                bpy_mod.ops.object.bake(type="DIFFUSE")
-                if metallic_inp is not None and not metallic_inp.is_linked and saved_metallic > 0.0:
-                    metallic_inp.default_value = saved_metallic
-
-                # 2. Bake ROUGHNESS
-                bake_node.image = rough_img
-                bpy_mod.ops.object.bake(type="ROUGHNESS")
-
-                diffuse_img.pack()
-                rough_img.pack()
-
-                _switch_material_to_baked_pbr(
-                    mat,
-                    diffuse_img,
-                    rough_img,
-                    metallic_val=saved_metallic,
-                    ior_val=saved_ior,
-                    alpha_val=saved_alpha,
+            if len(objs) == 1:
+                _bake_single_object_material(
+                    bpy_mod,
+                    scene,
+                    view_layer,
+                    orig_obj=objs[0],
+                    target_mat=orig_mat,
+                    bake_label=mat_name,
+                    res=res,
                 )
                 baked_materials.append(mat_name)
-            finally:
-                bpy_mod.data.objects.remove(temp_obj, do_unlink=True)
+            else:
+                # Multiple objects share this procedural material: bake a dedicated per-object copy
+                # with each object's exact matrix_world so procedural coordinates & UVs never clash.
+                for idx, orig_obj in enumerate(objs):
+                    per_obj_mat = orig_mat.copy()
+                    per_obj_mat.name = f"{mat_name}__baked_{idx}_{orig_obj.name}"
+                    shared_mesh = mesh_user_counts.get(orig_obj.data.name, 1) > 1
+                    _assign_baked_material_to_object(
+                        orig_obj,
+                        orig_mat,
+                        per_obj_mat,
+                        shared_mesh=shared_mesh,
+                    )
+                    _bake_single_object_material(
+                        bpy_mod,
+                        scene,
+                        view_layer,
+                        orig_obj=orig_obj,
+                        target_mat=per_obj_mat,
+                        bake_label=per_obj_mat.name,
+                        res=res,
+                    )
+                    baked_materials.append(per_obj_mat.name)
     finally:
         scene.render.engine = prev_engine
         if hasattr(scene, "cycles"):

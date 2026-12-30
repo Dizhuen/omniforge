@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +19,7 @@ from omniforge_core.assets import (
     normalize_and_pack_asset_blend,
 )
 from omniforge_core.compat.compat_53 import save_atomic_compressed_blend
+from omniforge_core.kernel.bake_pbr import ensure_non_overlapping_uv_layer
 from omniforge_core.kernel.playbooks import build_default_playbook
 from omniforge_core.kernel.runner import ForgeRunner
 from omniforge_core.kernel.stage_gate import (
@@ -30,7 +32,7 @@ from omniforge_core.qa.render_inspect import render_inspect
 
 
 def _create_sample_glb(glb_path: Path) -> Path:
-    """Create a real 2.0m-tall textured GLB off-origin at (3.0, -2.0, 0.5)."""
+    """Create a real 2.0m-tall textured GLB off-origin at (3.0, -2.0, 0.5) with a packed 16x16 PNG."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     mesh = bpy.data.meshes.new("ChairMesh")
     bm = bmesh.new()
@@ -44,10 +46,26 @@ def _create_sample_glb(glb_path: Path) -> Path:
     finally:
         bm.free()
 
+    ensure_non_overlapping_uv_layer(mesh)
+
+    # Create a real 16x16 checkerboard PNG texture and pack it into the GLB
+    tex_img = bpy.data.images.new("ChairWoodAlbedo", width=16, height=16, alpha=False)
+    pixels = np.zeros((16, 16, 4), dtype=np.float32)
+    for y in range(16):
+        for x in range(16):
+            if (x // 4 + y // 4) % 2 == 0:
+                pixels[y, x] = (0.55, 0.34, 0.16, 1.0)
+            else:
+                pixels[y, x] = (0.35, 0.20, 0.09, 1.0)
+    tex_img.pixels[:] = pixels.ravel().tolist()
+    tex_img.pack()
+
     mat = bpy.data.materials.new("ChairWood")
     nt = mat.node_tree
     bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
-    bsdf.inputs["Base Color"].default_value = (0.45, 0.28, 0.14, 1.0)
+    tex_node = nt.nodes.new("ShaderNodeTexImage")
+    tex_node.image = tex_img
+    nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
     mesh.materials.append(mat)
 
     obj = bpy.data.objects.new("ChairObj", mesh)
@@ -191,9 +209,14 @@ def test_polyhaven_fetcher_offline_http_cache_manifest_and_normalize(tmp_path: P
         assert Path(norm_meta["blend_path"]).is_file()
         assert abs(norm_meta["height_m"] - 1.5) < 1e-3
         assert abs(norm_meta["bounds_min"][2]) < 1e-4
+        assert norm_meta["image_count"] >= 1, f"Expected >= 1 packed texture image, got {norm_meta}"
 
-        # Re-open saved .blend and verify asset marking + exact AABB
+        # Re-open saved .blend and verify asset marking, packed image, and exact AABB
         bpy.ops.wm.open_mainfile(filepath=str(out_blend))
+        packed_imgs = [img for img in bpy.data.images if img.type == "IMAGE"]
+        assert len(packed_imgs) >= 1
+        assert all(img.packed_file is not None and int(img.size[0]) == 16 and int(img.size[1]) == 16 for img in packed_imgs)
+
         col = bpy.data.collections.get("asset::wooden_chair")
         assert col is not None
         assert col.asset_data is not None
@@ -252,7 +275,7 @@ def test_normalizer_fail_closed_on_zero_size_image(tmp_path: Path):
 
 
 def test_polish_export_final_render_profile_and_render_inspect_restore(tmp_path: Path):
-    """render_inspect restores Cycles settings; POLISH_EXPORT persists FinalRenderProfile in .blend."""
+    """render_inspect restores Cycles settings; POLISH_EXPORT persists FinalRenderProfile with AUTO device."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
 
@@ -308,6 +331,7 @@ def test_polish_export_final_render_profile_and_render_inspect_restore(tmp_path:
         view_transform="AgX",
         look="AgX - Medium High Contrast",
         exposure=0.15,
+        device_preference="AUTO",
     )
     final_blend = forge_dir / "exports" / "scene_final.blend"
     runner = ForgeRunner(forge_dir)
@@ -333,6 +357,7 @@ def test_polish_export_final_render_profile_and_render_inspect_restore(tmp_path:
     bpy.ops.wm.open_mainfile(filepath=str(final_blend))
     reopened = bpy.context.scene
     assert reopened.render.engine == "CYCLES"
+    assert reopened.cycles.device in ("CPU", "GPU")
     assert reopened.render.resolution_x == 1024
     assert reopened.render.resolution_y == 680
     assert reopened.cycles.samples == 64
@@ -343,23 +368,9 @@ def test_polish_export_final_render_profile_and_render_inspect_restore(tmp_path:
     assert abs(reopened.view_settings.exposure - 0.15) < 1e-4
 
 
-def test_procedural_pbr_bake_non_destructive_and_glb_textured(tmp_path: Path):
-    """Procedural object without UV (8-node TEX_BRICK+TEX_NOISE) bakes to textured GLB non-destructively."""
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    scene = bpy.context.scene
-
-    # Create a cube with ZERO UV layers
-    mesh = bpy.data.meshes.new("BrickWallMesh")
-    bm = bmesh.new()
-    try:
-        bmesh.ops.create_cube(bm, size=2.0)
-        bm.to_mesh(mesh)
-    finally:
-        bm.free()
-    assert len(mesh.uv_layers) == 0
-
-    # Build an 8-node procedural shader: TexCoord -> Mapping -> TEX_BRICK + TEX_NOISE -> Mix -> Principled BSDF -> Output
-    mat = bpy.data.materials.new("ProceduralBrickMat")
+def _build_procedural_brick_material(name: str):
+    """Build an 8-node procedural shader: TexCoord -> Mapping -> TEX_BRICK + TEX_NOISE -> Mix -> Principled BSDF."""
+    mat = bpy.data.materials.new(name)
     nt = mat.node_tree
     nt.nodes.clear()
 
@@ -397,6 +408,25 @@ def test_procedural_pbr_bake_non_destructive_and_glb_textured(tmp_path: Path):
     nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
 
     assert len(nt.nodes) == 8
+    return mat
+
+
+def test_procedural_pbr_bake_non_destructive_and_glb_textured(tmp_path: Path):
+    """Procedural object without UV (8-node TEX_BRICK+TEX_NOISE) bakes to textured GLB non-destructively."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    # Create a cube with ZERO UV layers
+    mesh = bpy.data.meshes.new("BrickWallMesh")
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_cube(bm, size=2.0)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    assert len(mesh.uv_layers) == 0
+
+    mat = _build_procedural_brick_material("ProceduralBrickMat")
     mesh.materials.append(mat)
 
     obj = bpy.data.objects.new("BrickWallObj", mesh)
@@ -451,3 +481,77 @@ def test_procedural_pbr_bake_non_destructive_and_glb_textured(tmp_path: Path):
             max_luma_std = luma_std
 
     assert max_luma_std > 0.005, f"Baked texture looks flat/empty (max_luma_std={max_luma_std:.6f})"
+
+
+def test_procedural_pbr_bake_multi_mesh_shared_material_and_matrix_world(tmp_path: Path):
+    """2 distinct UV-less meshes sharing one procedural material (one shifted/rotated) both get UVs & baked textures."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    shared_mat = _build_procedural_brick_material("SharedBrickMat")
+
+    # Mesh 1: cube at origin, 0 UV layers
+    mesh_a = bpy.data.meshes.new("WallMesh_A")
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_cube(bm, size=1.8)
+        bm.to_mesh(mesh_a)
+    finally:
+        bm.free()
+    assert len(mesh_a.uv_layers) == 0
+    mesh_a.materials.append(shared_mat)
+    obj_a = bpy.data.objects.new("WallObj_A", mesh_a)
+    obj_a["forge_role"] = "render_primary"
+    scene.collection.objects.link(obj_a)
+
+    # Mesh 2: distinct prism/box shifted & rotated (matrix_world != Identity), 0 UV layers
+    mesh_b = bpy.data.meshes.new("PillarMesh_B")
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=8, radius1=0.6, radius2=0.5, depth=2.2)
+        bm.to_mesh(mesh_b)
+    finally:
+        bm.free()
+    assert len(mesh_b.uv_layers) == 0
+    mesh_b.materials.append(shared_mat)
+    obj_b = bpy.data.objects.new("PillarObj_B", mesh_b)
+    obj_b.location = (4.5, -2.0, 1.1)
+    obj_b.rotation_euler = (0.0, math.radians(15.0), math.radians(42.0))
+    obj_b["forge_role"] = "render_primary"
+    scene.collection.objects.link(obj_b)
+    bpy.context.view_layer.update()
+
+    glb_path = tmp_path / "multi_mesh_shared_brick.glb"
+    export_assembled_scene_glb(
+        glb_path,
+        bake_procedural_pbr=True,
+        bake_resolution=128,
+        bake_samples=4,
+        bpy_mod=bpy,
+    )
+    assert glb_path.is_file() and glb_path.stat().st_size > 0
+
+    # Re-import .glb and assert BOTH meshes have non-empty UVs and textured materials with luma_std > 0.005
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=str(glb_path))
+
+    reimp_meshes = [o for o in bpy.data.objects if o.type == "MESH" and o.data is not None]
+    assert len(reimp_meshes) == 2, f"Expected 2 meshes after GLB import, got {[o.name for o in reimp_meshes]}"
+
+    for obj in reimp_meshes:
+        assert len(obj.data.uv_layers) >= 1, f"Mesh {obj.name!r} has 0 UV layers after multi-mesh bake!"
+        tex_imgs = []
+        for slot in obj.material_slots:
+            if slot.material is not None and slot.material.node_tree is not None:
+                for node in slot.material.node_tree.nodes:
+                    if node.type == "TEX_IMAGE" and node.image is not None:
+                        tex_imgs.append(node.image)
+        assert len(tex_imgs) >= 1, f"Mesh {obj.name!r} has no baked TEX_IMAGE after multi-mesh bake!"
+        best_std = 0.0
+        for img in tex_imgs:
+            w, h = int(img.size[0]), int(img.size[1])
+            assert w > 0 and h > 0
+            px = np.array(img.pixels[:], dtype=np.float32).reshape((h, w, 4))
+            luma = 0.2126 * px[:, :, 0] + 0.7152 * px[:, :, 1] + 0.0722 * px[:, :, 2]
+            best_std = max(best_std, float(np.std(luma)))
+        assert best_std > 0.005, f"Mesh {obj.name!r} baked texture looks flat (luma_std={best_std:.6f})"

@@ -37,7 +37,7 @@ def build(ctx, params):
         gbsdf.inputs["Base Color"].default_value = (1.0, 0.92, 0.72, 1.0)
         gbsdf.inputs["Roughness"].default_value = 0.15
 
-    # Pole + plinth
+    # Pole + plinth + arm (arm bottom at h - 0.16)
     bm_pole = bmesh.new()
     bmesh.ops.create_cone(
         bm_pole,
@@ -56,7 +56,7 @@ def build(ctx, params):
     )
     _make_mesh_obj(ctx, f"{ctx.step_id}_pole", bm_pole, mat=metal, role="render_primary")
 
-    # Lantern housing
+    # Lantern housing mounted flush beneath arm (top at h - 0.16)
     bm_head = bmesh.new()
     bmesh.ops.create_cone(
         bm_head,
@@ -66,16 +66,17 @@ def build(ctx, params):
         radius1=0.18,
         radius2=0.26,
         depth=0.32,
-        matrix=Matrix.Translation((arm, 0.0, h - 0.30)),
+        matrix=Matrix.Translation((arm, 0.0, h - 0.32)),
     )
-    _make_mesh_obj(ctx, f"{ctx.step_id}_lantern", bm_head, mat=glass, role="render_primary")
+    lantern_obj = _make_mesh_obj(ctx, f"{ctx.step_id}_lantern", bm_head, mat=glass, role="render_primary")
+    lantern_obj["forge_structural_joint"] = True
 
     # Point light
     ldata = bpy.data.lights.new(f"{ctx.step_id}_light", type="POINT")
     ldata.energy = 120.0
     ldata.color = (1.0, 0.9, 0.72)
     lobj = bpy.data.objects.new(f"{ctx.step_id}_light", ldata)
-    lobj.location = (arm, 0.0, h - 0.48)
+    lobj.location = (arm, 0.0, h - 0.50)
     ctx.collection.objects.link(lobj)
     ctx.set_forge_role(lobj, "render_primary")
 

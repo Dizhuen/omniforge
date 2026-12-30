@@ -9,6 +9,7 @@ from typing import Iterable, Sequence
 
 from ..compat.compat_53 import (
     configure_render_engine,
+    detect_cycles_compute_device,
     muted_file_output_nodes,
     purge_orphans,
 )
@@ -28,6 +29,9 @@ class RenderInspectResult:
     contact_sheet_path: Path | None = None
     added_fallback_light: bool = False
 
+VALID_DEVICE_PREFERENCES = frozenset({"AUTO", "CPU", "GPU"})
+
+
 @dataclass(frozen=True)
 class FinalRenderProfile:
     """Production render profile applied to a scene before saving the final .blend."""
@@ -41,16 +45,36 @@ class FinalRenderProfile:
     view_transform: str = "AgX"
     look: str = "AgX - Medium High Contrast"
     exposure: float = 0.0
+    device_preference: str = "AUTO"
 
 
-def apply_final_render_profile(scene, profile: FinalRenderProfile) -> None:
-    """Apply FinalRenderProfile settings cleanly onto a Blender 5.3.1 scene."""
+def apply_final_render_profile(scene, profile: FinalRenderProfile, bpy_mod=None) -> dict[str, object]:
+    """Apply FinalRenderProfile settings cleanly onto a Blender 5.3.1 scene.
+
+    Honors ``profile.device_preference`` (``"AUTO" | "CPU" | "GPU"``), selecting GPU
+    when a supported Cycles GPU backend is available and safely falling back to CPU
+    on headless/CPU-only VMs.
+    """
+    pref = str(profile.device_preference).upper()
+    if pref not in VALID_DEVICE_PREFERENCES:
+        raise ValueError(
+            f"Unsupported device_preference {profile.device_preference!r}; "
+            f"expected one of {sorted(VALID_DEVICE_PREFERENCES)}"
+        )
+
+    if pref == "CPU":
+        device_info = {"device": "CPU", "compute_device_type": "NONE", "devices": []}
+        force_cpu = True
+    else:
+        device_info = detect_cycles_compute_device(bpy_mod=bpy_mod, activate=True)
+        force_cpu = device_info["device"] != "GPU"
+
     configure_render_engine(
         scene,
         engine=profile.engine,
         samples=profile.samples,
         use_denoising=profile.use_denoising,
-        force_cpu=True,
+        force_cpu=force_cpu,
         resolution_x=profile.resolution[0],
         resolution_y=profile.resolution[1],
     )
@@ -63,6 +87,7 @@ def apply_final_render_profile(scene, profile: FinalRenderProfile) -> None:
         scene.view_settings.view_transform = str(profile.view_transform)
         scene.view_settings.look = str(profile.look)
         scene.view_settings.exposure = float(profile.exposure)
+    return device_info
 
 
 @dataclass(frozen=True)

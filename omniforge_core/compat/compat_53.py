@@ -10,12 +10,13 @@ import os
 import uuid
 import warnings
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 TARGET_BLENDER_VERSION = (5, 3, 1)
 MIN_BLENDER_VERSION = (5, 3, 0)
 
 _REGISTERED_CLEANUPS: list[Callable] = []
+_CYCLES_GPU_BACKENDS: tuple[str, ...] = ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
 
 
 class BlenderVersionError(RuntimeError):
@@ -52,6 +53,66 @@ def force_cpu_compositor(scene) -> str:
         scene.render.compositor_device = "CPU"
         return scene.render.compositor_device
     return "CPU"
+
+
+def detect_cycles_compute_device(
+    bpy_mod=None,
+    *,
+    activate: bool = True,
+) -> dict[str, Any]:
+    """Detect the best available Cycles compute device (OPTIX/CUDA/HIP/METAL/ONEAPI) with CPU fallback.
+
+    Returns a dict with keys:
+    - ``device``: ``"GPU"`` if a non-CPU Cycles compute device is available, else ``"CPU"``
+    - ``compute_device_type``: backend name (e.g. ``"OPTIX"``) or ``"NONE"`` for CPU
+    - ``devices``: list of detected device names for the chosen backend
+    """
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    prefs = getattr(bpy_mod.context, "preferences", None)
+    addons = getattr(prefs, "addons", None) if prefs is not None else None
+    cycles_addon = addons.get("cycles") if addons is not None else None
+    if cycles_addon is None or not hasattr(cycles_addon, "preferences"):
+        return {"device": "CPU", "compute_device_type": "NONE", "devices": []}
+
+    cp = cycles_addon.preferences
+    prop = cp.bl_rna.properties.get("compute_device_type")
+    supported_enums = {item.identifier for item in prop.enum_items} if prop is not None else set()
+    prev_type = str(getattr(cp, "compute_device_type", "NONE"))
+
+    cpu_names: list[str] = []
+    for backend in _CYCLES_GPU_BACKENDS:
+        if backend not in supported_enums:
+            continue
+        try:
+            cp.compute_device_type = backend
+            cp.get_devices()
+        except (RuntimeError, TypeError, ValueError):
+            continue
+        gpu_devs = [d for d in cp.devices if str(getattr(d, "type", "CPU")) != "CPU"]
+        if not cpu_names:
+            cpu_names = [str(d.name) for d in cp.devices if str(getattr(d, "type", "")) == "CPU"]
+        if gpu_devs:
+            if activate:
+                for d in cp.devices:
+                    d.use = str(getattr(d, "type", "CPU")) != "CPU"
+            else:
+                with contextlib.suppress(RuntimeError, TypeError, ValueError):
+                    cp.compute_device_type = prev_type
+            return {
+                "device": "GPU",
+                "compute_device_type": backend,
+                "devices": [str(d.name) for d in gpu_devs],
+            }
+
+    if activate:
+        with contextlib.suppress(RuntimeError, TypeError, ValueError):
+            cp.compute_device_type = "NONE"
+    else:
+        with contextlib.suppress(RuntimeError, TypeError, ValueError):
+            cp.compute_device_type = prev_type
+    return {"device": "CPU", "compute_device_type": "NONE", "devices": cpu_names}
 
 
 def configure_render_engine(

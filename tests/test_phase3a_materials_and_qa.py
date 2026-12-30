@@ -12,7 +12,7 @@ from omniforge_core.kernel.asset_library import (
     kitbash_collection_from_library,
     mark_collection_as_asset,
 )
-from omniforge_core.kernel.materials import deduplicate_materials
+from omniforge_core.kernel.materials import deduplicate_materials, material_structural_signature
 from omniforge_core.kernel.playbooks import load_playbook
 from omniforge_core.kernel.stage_gate import export_assembled_scene_glb
 from omniforge_core.qa.checks import SpatialQAConfig, check_mesh_or_collection
@@ -103,14 +103,13 @@ def test_material_dedup_across_3_collections_and_glb_roundtrip(tmp_path: Path):
     assert (0.62, 0.58, 0.52) in stone_colors.values()
     assert (0.78, 0.12, 0.10) in stone_colors.values()
 
-    # Export to .glb and re-import into a clean scene
+    # Export to .glb and re-import into a clean scene (assert GLB material cleanliness AS-IS without post-dedup!)
     glb_path = tmp_path / "district_props.glb"
     export_assembled_scene_glb(glb_path, bpy_mod=bpy)
     assert glb_path.is_file() and glb_path.stat().st_size > 0
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(glb_path))
-    deduplicate_materials(bpy_mod=bpy)
 
     reimp_iron = [m.name for m in bpy.data.materials if m.name.startswith("Mat_WroughtIron")]
     reimp_stone = [m.name for m in bpy.data.materials if m.name.startswith("Mat_Stone")]
@@ -118,8 +117,107 @@ def test_material_dedup_across_3_collections_and_glb_roundtrip(tmp_path: Path):
     assert len(reimp_stone) == 2, f"GLB roundtrip lost or duplicated stone variants: {reimp_stone}"
 
 
+def test_material_signature_negative_swapped_links_rgb_value_and_group():
+    """Swapped links between same-bl_idname nodes, different RGB/Value outputs, and different ShaderNodeGroups must NOT merge."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    col = bpy.data.collections.new("SigNegatives")
+    bpy.context.scene.collection.children.link(col)
+
+    # 1. Swapped links between two ShaderNodeMath nodes (same bl_idname, different constant inputs)
+    def _build_swapped_math(name: str, swap: bool):
+        mat = bpy.data.materials.new(name)
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        m_a = nt.nodes.new("ShaderNodeMath")
+        m_a.operation = "ADD"
+        m_a.inputs[0].default_value = 0.15
+        m_a.inputs[1].default_value = 0.05
+        m_b = nt.nodes.new("ShaderNodeMath")
+        m_b.operation = "ADD"
+        m_b.inputs[0].default_value = 0.75
+        m_b.inputs[1].default_value = 0.10
+        if not swap:
+            nt.links.new(m_a.outputs["Value"], bsdf.inputs["Roughness"])
+            nt.links.new(m_b.outputs["Value"], bsdf.inputs["Metallic"])
+        else:
+            nt.links.new(m_b.outputs["Value"], bsdf.inputs["Roughness"])
+            nt.links.new(m_a.outputs["Value"], bsdf.inputs["Metallic"])
+        return mat
+
+    mat_swap_a = _build_swapped_math("Mat_Swap", False)
+    mat_swap_b = _build_swapped_math("Mat_Swap.001", True)
+    assert material_structural_signature(mat_swap_a) != material_structural_signature(mat_swap_b)
+    _make_box("BoxSwapA", col, center=(0.0, 0.0, 0.5), mat=mat_swap_a)
+    _make_box("BoxSwapB", col, center=(2.0, 0.0, 0.5), mat=mat_swap_b)
+
+    # 2. Different ShaderNodeRGB outputs
+    def _build_rgb(name: str, rgba: tuple[float, float, float, float]):
+        mat = bpy.data.materials.new(name)
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        rgb = nt.nodes.new("ShaderNodeRGB")
+        rgb.outputs[0].default_value = rgba
+        nt.links.new(rgb.outputs[0], bsdf.inputs["Base Color"])
+        return mat
+
+    mat_rgb_a = _build_rgb("Mat_RGB", (0.9, 0.1, 0.1, 1.0))
+    mat_rgb_b = _build_rgb("Mat_RGB.001", (0.1, 0.1, 0.9, 1.0))
+    assert material_structural_signature(mat_rgb_a) != material_structural_signature(mat_rgb_b)
+    _make_box("BoxRgbA", col, center=(4.0, 0.0, 0.5), mat=mat_rgb_a)
+    _make_box("BoxRgbB", col, center=(6.0, 0.0, 0.5), mat=mat_rgb_b)
+
+    # 3. Different ShaderNodeValue outputs
+    def _build_val(name: str, val: float):
+        mat = bpy.data.materials.new(name)
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        vn = nt.nodes.new("ShaderNodeValue")
+        vn.outputs[0].default_value = val
+        nt.links.new(vn.outputs[0], bsdf.inputs["Roughness"])
+        return mat
+
+    mat_val_a = _build_val("Mat_Val", 0.15)
+    mat_val_b = _build_val("Mat_Val.001", 0.85)
+    assert material_structural_signature(mat_val_a) != material_structural_signature(mat_val_b)
+    _make_box("BoxValA", col, center=(8.0, 0.0, 0.5), mat=mat_val_a)
+    _make_box("BoxValB", col, center=(10.0, 0.0, 0.5), mat=mat_val_b)
+
+    # 4. Different ShaderNodeGroup.node_tree
+    grp_a = bpy.data.node_groups.new("Group_Matte", "ShaderNodeTree")
+    grp_b = bpy.data.node_groups.new("Group_Glossy", "ShaderNodeTree")
+    for grp, r_val in ((grp_a, 0.9), (grp_b, 0.1)):
+        grp.interface.new_socket(name="Roughness", in_out="OUTPUT", socket_type="NodeSocketFloat")
+        g_out = grp.nodes.new("NodeGroupOutput")
+        g_val = grp.nodes.new("ShaderNodeValue")
+        g_val.outputs[0].default_value = r_val
+        grp.links.new(g_val.outputs[0], g_out.inputs["Roughness"])
+
+    def _build_grp(name: str, grp):
+        mat = bpy.data.materials.new(name)
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        gn = nt.nodes.new("ShaderNodeGroup")
+        gn.node_tree = grp
+        nt.links.new(gn.outputs["Roughness"], bsdf.inputs["Roughness"])
+        return mat
+
+    mat_grp_a = _build_grp("Mat_Grp", grp_a)
+    mat_grp_b = _build_grp("Mat_Grp.001", grp_b)
+    assert material_structural_signature(mat_grp_a) != material_structural_signature(mat_grp_b)
+    _make_box("BoxGrpA", col, center=(12.0, 0.0, 0.5), mat=mat_grp_a)
+    _make_box("BoxGrpB", col, center=(14.0, 0.0, 0.5), mat=mat_grp_b)
+
+    # Running deduplicate_materials must NOT collapse any of these 4 distinct pairs!
+    res = deduplicate_materials(bpy_mod=bpy)
+    assert res["remapped_count"] == 0, f"Unexpectedly collapsed distinct materials: {res['remapped']}"
+    assert len([m for m in bpy.data.materials if m.name.startswith("Mat_Swap")]) == 2
+    assert len([m for m in bpy.data.materials if m.name.startswith("Mat_RGB")]) == 2
+    assert len([m for m in bpy.data.materials if m.name.startswith("Mat_Val")]) == 2
+    assert len([m for m in bpy.data.materials if m.name.startswith("Mat_Grp")]) == 2
+
+
 def test_raycast_grounding_on_support_surface():
-    """Sidewalk forge_support=True at z=0.15m: z=0.15m PASS, z=0.186m (+3.6cm) FAIL(floating)."""
+    """Sidewalk forge_support=True at z=0.15m: z=0.15m PASS, z=0.186m FAIL(floating), z=0.05m FAIL(sunken)."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     col = bpy.data.collections.new("Sidewalk_Scene")
     bpy.context.scene.collection.children.link(col)
@@ -159,6 +257,18 @@ def test_raycast_grounding_on_support_surface():
     assert len(floating_defects) == 1
     assert floating_defects[0]["object"] == "Signpost"
     assert abs(floating_defects[0]["support_z"] - 0.15) < 1e-4
+
+    # Sink signpost by 10cm into the raised sidewalk: min_z = 0.05m (< 0.15 - 0.05 = 0.10m) -> FAIL (sunken)
+    sign.location.z = -0.10
+    bpy.context.view_layer.update()
+
+    res_sunken = check_mesh_or_collection(col, socket="collection", spatial_qa=cfg)
+    assert not res_sunken.passed, "Expected FAIL (sunken) when signpost sinks 10cm into z=0.15m sidewalk"
+    sunken_defects = [d for d in res_sunken.metrics["defects"] if d["code"] == "sunken"]
+    assert len(sunken_defects) == 1
+    assert sunken_defects[0]["object"] == "Signpost"
+    assert abs(sunken_defects[0]["min_z"] - 0.05) < 1e-4
+    assert abs(sunken_defects[0]["support_z"] - 0.15) < 1e-4
 
 
 def test_recursive_internal_overlap_in_collection_instance():
@@ -210,10 +320,12 @@ def test_recursive_internal_overlap_in_collection_instance():
 
 
 def test_environment_modular_playbook_tightened_thresholds():
-    """Verify environment_modular.json enforces overlap_epsilon=0.015 and ground_tolerance=0.05."""
+    """Verify environment_modular.json enforces overlap_epsilon=0.015, ground_tolerance=0.05, and check_internal_overlap."""
     pb = load_playbook(Path("playbooks/environment_modular.json"))
     for stage in ("BLOCKOUT", "ASSEMBLY_DETAILING", "LOOKDEV_LIGHTING"):
         sqa = pb.policy_for(stage).spatial_qa
         assert sqa is not None
         assert sqa.overlap_epsilon == 0.015
         assert sqa.ground_tolerance == 0.05
+    assert pb.policy_for("ASSEMBLY_DETAILING").spatial_qa.check_internal_overlap is True
+    assert pb.policy_for("LOOKDEV_LIGHTING").spatial_qa.check_internal_overlap is True

@@ -38,6 +38,7 @@
       "replaces_stages": ["BLOCKOUT"],
       "spatial_qa": {
         "check_overlap": true,
+        "check_internal_overlap": true,
         "check_grounding": true,
         "check_materials": false,
         "ground_z": 0.0,
@@ -58,6 +59,7 @@
       "printable_cad": false,
       "spatial_qa": {
         "check_overlap": true,
+        "check_internal_overlap": true,
         "check_grounding": true,
         "check_materials": true,
         "ground_z": 0.0,
