@@ -35,6 +35,7 @@ from ..qa.render_inspect import (
 from ..qa.vlm_critic import (
     VLMCriticFn,
     VLMCritiqueVerdict,
+    compute_images_sha256,
     heuristic_visual_critic,
     write_approval_gate,
 )
@@ -345,6 +346,8 @@ class StageGateMachine:
         self,
         forge_dir: str | Path,
         playbook: PlaybookSpec | None = None,
+        *,
+        resume: bool = False,
     ):
         self.forge_dir = Path(forge_dir).resolve()
         self.forge_dir.mkdir(parents=True, exist_ok=True)
@@ -354,7 +357,33 @@ class StageGateMachine:
         self._stage_collections: dict[str, list[str]] = {s: [] for s in STAGE_ORDER}
         self._stage_inspect_images: dict[str, list[Path]] = {s: [] for s in STAGE_ORDER}
         self.current_stage: str = STAGE_ORDER[0]
+        if resume:
+            self._load_persisted_state()
         self._persist_state()
+
+    def _load_persisted_state(self) -> None:
+        state_path = self.forge_dir / "stage_gate_state.json"
+        if not state_path.is_file():
+            return
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_statuses = raw.get("stage_statuses", {})
+        if isinstance(saved_statuses, dict):
+            for st in STAGE_ORDER:
+                if st in saved_statuses:
+                    self.stage_statuses[st] = str(saved_statuses[st])
+        cur = raw.get("current_stage")
+        if cur in STAGE_ORDER:
+            self.current_stage = str(cur)
+        saved_cols = raw.get("stage_collections", {})
+        if isinstance(saved_cols, dict):
+            for st in STAGE_ORDER:
+                if isinstance(saved_cols.get(st), list):
+                    self._stage_collections[st] = [str(c) for c in saved_cols[st]]
+        saved_imgs = raw.get("stage_inspect_images", {})
+        if isinstance(saved_imgs, dict):
+            for st in STAGE_ORDER:
+                if isinstance(saved_imgs.get(st), list):
+                    self._stage_inspect_images[st] = [Path(p) for p in saved_imgs[st]]
 
     @property
     def _collected_inspect_images(self) -> list[Path]:
@@ -373,6 +402,10 @@ class StageGateMachine:
             "current_stage": self.current_stage,
             "stage_order": list(STAGE_ORDER),
             "stage_statuses": dict(self.stage_statuses),
+            "stage_collections": {s: list(self._stage_collections[s]) for s in STAGE_ORDER},
+            "stage_inspect_images": {
+                s: [str(p) for p in self._stage_inspect_images[s]] for s in STAGE_ORDER
+            },
             "updated_at": time.time(),
         }
         tmp = self.forge_dir / ".stage_gate_state.json.tmp"
@@ -585,6 +618,17 @@ class StageGateMachine:
                     bpy_mod=bpy_mod,
                 )
                 stage_inspect_images.extend(stage_inspect.image_paths)
+                vlm_state_path = self.forge_dir / "vlm_state.json"
+                vlm_state = {
+                    "step_id": "lookdev_lighting",
+                    "stage": stage,
+                    "image_paths": [str(p) for p in stage_inspect.image_paths],
+                    "image_sha256": compute_images_sha256(stage_inspect.image_paths),
+                    "updated_at": time.time(),
+                }
+                vlm_tmp = self.forge_dir / ".vlm_state.json.tmp"
+                vlm_tmp.write_text(json.dumps(vlm_state, indent=2, ensure_ascii=False), encoding="utf-8")
+                vlm_tmp.replace(vlm_state_path)
                 assert effective_critic is not None
                 stage_vlm = effective_critic(
                     "lookdev_lighting",

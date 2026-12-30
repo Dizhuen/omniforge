@@ -32,3 +32,6 @@ jobs:
         run: |
           mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
           xvfb-run -a .venv/bin/pytest -vv -rs
+      - name: Build and validate Blender Extension archive
+        run: |
+          .venv/bin/python -m omniforge_core.cli build-extension --out "${{ github.workspace }}/.tmp/omniforge_extension.zip"

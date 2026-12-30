@@ -10,7 +10,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from ..compat.compat_53 import purge_orphans, save_atomic_compressed_blend
+from ..compat.compat_53 import (
+    detect_cycles_compute_device,
+    purge_orphans,
+    save_atomic_compressed_blend,
+)
 from ..qa.checks import (
     QAResult,
     SpatialQAConfig,
@@ -25,7 +29,13 @@ from ..qa.vlm_critic import (
     VLMCritiqueVerdict,
     write_approval_gate,
 )
-from ..sandbox.job_manifest import JobEntry, classify_job, write_job_manifest
+from ..sandbox.job_manifest import (
+    JobEntry,
+    classify_job,
+    read_job_manifest,
+    update_job_manifest_entry,
+    write_job_manifest,
+)
 from ..sandbox.worker import (
     DEFAULT_MAX_RSS_MIB,
     DEFAULT_TIMEOUT_SEC,
@@ -148,6 +158,10 @@ class ForgeRunner:
                 s.step_id,
                 contracts[s.step_id],
                 estimated_scene_mib=s.estimated_scene_mib,
+                cartridge_path=s.cartridge_dir,
+                params=s.params,
+                seed=s.seed,
+                status="planned",
             )
             for s in ordered
         }
@@ -168,6 +182,20 @@ class ForgeRunner:
         for step in ordered:
             job_entry = job_entries_by_id[step.step_id]
             if self.vm_strict_mode and job_entry.target_host == "gpu_host":
+                deferred_blend: Path | None = None
+                if bpy_mod is not None:
+                    deferred_blend = save_atomic_compressed_blend(
+                        self.forge_dir / "snapshots" / f"deferred_input_{step.step_id}.blend",
+                        bpy_mod=bpy_mod,
+                    )
+                update_job_manifest_entry(
+                    self.forge_dir,
+                    step.step_id,
+                    {
+                        "status": "deferred_to_gpu_host",
+                        "input_blend": str(deferred_blend) if deferred_blend is not None else None,
+                    },
+                )
                 rep = StepExecutionReport(
                     step_id=step.step_id,
                     ok=False,
@@ -193,8 +221,18 @@ class ForgeRunner:
             if report.inspect_result is not None:
                 all_inspect_images.extend(report.inspect_result.image_paths)
             if not report.ok:
+                update_job_manifest_entry(
+                    self.forge_dir,
+                    step.step_id,
+                    {"status": "failed", "error": report.error or "Step failed"},
+                )
                 all_succeeded = False
                 break
+            update_job_manifest_entry(
+                self.forge_dir,
+                step.step_id,
+                {"status": "completed", "error": None},
+            )
             scene_metadata["completed_steps"].append(step.step_id)
 
         if all_succeeded and save_final_blend_path is not None and bpy_mod is not None:
@@ -445,3 +483,136 @@ class ForgeRunner:
             rolled_back_snapshot_id=rolled_back_id,
             error=last_error,
         )
+
+
+def execute_deferred_gpu_jobs(
+    workspace_dir: str | Path,
+    *,
+    device_preference: str = "AUTO",
+    bpy_mod=None,
+    python_executable: str | None = None,
+    target_host: str = "gpu_host",
+) -> dict[str, Any]:
+    """Execute all jobs marked ``deferred_to_gpu_host`` in ``.forge/job_manifest.json``.
+
+    Detects the best available Cycles compute device via ``detect_cycles_compute_device``
+    (OPTIX/CUDA/HIP/METAL/ONEAPI with safe CPU fallback), runs each deferred step via
+    ``ForgeRunner(vm_strict_mode=False)``, merges its output into the Blender scene, and
+    updates ``.forge/job_manifest.json`` atomically.
+    """
+    ws = Path(workspace_dir).resolve()
+    forge_dir = (ws / ".forge") if (ws / ".forge" / "job_manifest.json").is_file() else ws
+    manifest = read_job_manifest(forge_dir)
+    if manifest is None:
+        return {
+            "ok": True,
+            "executed_count": 0,
+            "device_info": {"device": "CPU", "compute_device_type": "NONE", "devices": []},
+            "results": [],
+            "message": f"No job_manifest.json found in {forge_dir}",
+        }
+
+    deferred_jobs = [
+        j
+        for j in manifest.get("jobs", [])
+        if j.get("status") == "deferred_to_gpu_host"
+        and (not target_host or j.get("target_host") == target_host)
+    ]
+
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    pref = str(device_preference).upper()
+    if pref not in ("AUTO", "CPU", "GPU"):
+        raise ValueError(f"Unsupported device_preference {device_preference!r}; expected AUTO, CPU, or GPU")
+
+    if pref == "CPU":
+        device_info = {"device": "CPU", "compute_device_type": "NONE", "devices": []}
+    else:
+        device_info = detect_cycles_compute_device(bpy_mod=bpy_mod, activate=True)
+
+    if not deferred_jobs:
+        return {
+            "ok": True,
+            "executed_count": 0,
+            "device_info": device_info,
+            "results": [],
+            "message": "No deferred GPU jobs pending.",
+        }
+
+    exec_runner = ForgeRunner(
+        forge_dir=forge_dir,
+        python_executable=python_executable,
+        vm_strict_mode=False,
+    )
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    opened_blend: str | None = None
+
+    for job in deferred_jobs:
+        step_id = str(job["step_id"])
+        cpath_str = str(job.get("cartridge_path", "")).strip()
+        if not cpath_str:
+            err = f"Deferred job {step_id!r} has no cartridge_path in job_manifest.json"
+            update_job_manifest_entry(
+                forge_dir,
+                step_id,
+                {
+                    "status": "failed",
+                    "executed_device": device_info["device"],
+                    "compute_device_type": device_info["compute_device_type"],
+                    "error": err,
+                },
+            )
+            results.append({"step_id": step_id, "ok": False, "error": err})
+            all_ok = False
+            continue
+
+        in_blend = job.get("input_blend")
+        if in_blend and Path(in_blend).is_file() and opened_blend != str(in_blend):
+            bpy_mod.ops.wm.open_mainfile(filepath=str(in_blend))
+            opened_blend = str(in_blend)
+
+        contract = load_cartridge_contract(cpath_str)
+        step = StepSpec(
+            step_id=step_id,
+            cartridge_dir=Path(cpath_str),
+            params=dict(job.get("params", {})),
+            seed=int(job.get("seed", 0)),
+            estimated_scene_mib=float(job.get("estimated_scene_mib", 0.0)),
+        )
+        rep = exec_runner._run_single_step(
+            step,
+            contract,
+            scene_metadata={"completed_steps": [], "executed_on": device_info["device"]},
+            bpy_mod=bpy_mod,
+        )
+        update_job_manifest_entry(
+            forge_dir,
+            step_id,
+            {
+                "status": "completed" if rep.ok else "failed",
+                "executed_device": device_info["device"],
+                "compute_device_type": device_info["compute_device_type"],
+                "error": rep.error or None,
+            },
+        )
+        results.append(
+            {
+                "step_id": step_id,
+                "ok": rep.ok,
+                "attempts": rep.attempts,
+                "collection": rep.merge_result.collection_name if rep.merge_result else None,
+                "error": rep.error or None,
+            }
+        )
+        if not rep.ok:
+            all_ok = False
+
+    return {
+        "ok": all_ok,
+        "executed_count": len(results),
+        "device_info": device_info,
+        "results": results,
+    }

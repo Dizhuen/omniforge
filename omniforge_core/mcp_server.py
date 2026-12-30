@@ -1,0 +1,299 @@
+"""Pure-stdlib JSON-RPC 2.0 MCP server over stdio exposing the OmniForge CLI facade."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any, TextIO
+
+from . import cli
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "omniforge-mcp", "version": "0.1.0"}
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "omniforge_select_playbook",
+        "description": "Select an OmniForge playbook for a 3D task, initialize .forge/, and return all 5 stages and policies.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "description": "Workspace directory path"},
+                "task": {"type": "string", "description": "Natural language task description (EN/RU)"},
+                "playbook_id": {"type": "string", "description": "Optional explicit playbook id"},
+            },
+            "required": ["workspace", "task"],
+        },
+    },
+    {
+        "name": "omniforge_get_context",
+        "description": "Return Stage 1 routing index and optional Stage 2 codegen context with active stage & playbook constraints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "stage": {"type": "string"},
+                "cartridge": {"type": "string", "description": "Optional cartridge id or directory path"},
+            },
+            "required": ["workspace", "stage"],
+        },
+    },
+    {
+        "name": "omniforge_run_stage",
+        "description": "Run a Stage-Gate stage through StageGateMachine with tool-gating and anti-slop enforcement.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "stage": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "List of step specification objects (step_id, cartridge_dir, params, ...)",
+                },
+                "blend_path": {"type": "string"},
+                "out_blend": {"type": "string"},
+                "out_glb": {"type": "string"},
+                "vlm_verdict_path": {"type": "string"},
+                "render_engine": {"type": "string", "enum": ["WORKBENCH", "CYCLES"]},
+                "vm_strict_mode": {"type": "boolean"},
+            },
+            "required": ["workspace", "stage", "steps"],
+        },
+    },
+    {
+        "name": "omniforge_submit_vlm_verdict",
+        "description": "Validate VLM JSON verdict via parse_vlm_verdict_json and atomically bind it to the current attempt's image_sha256.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "step_id": {"type": "string"},
+                "verdict": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "VLM verdict JSON object or string",
+                },
+                "image_sha256": {
+                    "type": "string",
+                    "description": "SHA-256 digest of the current attempt's rendered inspection image(s)",
+                },
+            },
+            "required": ["workspace", "step_id", "verdict", "image_sha256"],
+        },
+    },
+    {
+        "name": "omniforge_status",
+        "description": "Return current 5-stage FSM status, job_manifest.json, approval_gate.json, and vlm_state.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+            },
+            "required": ["workspace"],
+        },
+    },
+    {
+        "name": "omniforge_approve_gate",
+        "description": "Atomically approve or reject .forge/approval_gate.json with an optional note.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "decision": {"type": "string", "enum": ["approved", "rejected"]},
+                "note": {"type": "string"},
+            },
+            "required": ["workspace", "decision"],
+        },
+    },
+]
+
+
+def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "omniforge_select_playbook":
+        return cli.cmd_init(
+            workspace=arguments["workspace"],
+            task=arguments["task"],
+            playbook_id=arguments.get("playbook_id"),
+        )
+    if name == "omniforge_get_context":
+        return cli.cmd_context(
+            workspace=arguments["workspace"],
+            stage=arguments["stage"],
+            cartridge=arguments.get("cartridge"),
+        )
+    if name == "omniforge_run_stage":
+        return cli.cmd_run_stage(
+            workspace=arguments["workspace"],
+            stage=arguments["stage"],
+            steps=list(arguments.get("steps", [])),
+            blend_path=arguments.get("blend_path"),
+            out_blend=arguments.get("out_blend"),
+            out_glb=arguments.get("out_glb"),
+            vlm_verdict_path=arguments.get("vlm_verdict_path"),
+            render_engine=arguments.get("render_engine", "WORKBENCH"),
+            vm_strict_mode=bool(arguments.get("vm_strict_mode", False)),
+        )
+    if name == "omniforge_submit_vlm_verdict":
+        return cli.cmd_submit_vlm_verdict(
+            workspace=arguments["workspace"],
+            step_id=arguments["step_id"],
+            verdict_json=arguments["verdict"],
+            image_sha256=arguments["image_sha256"],
+        )
+    if name == "omniforge_status":
+        return cli.cmd_status(workspace=arguments["workspace"])
+    if name == "omniforge_approve_gate":
+        return cli.cmd_approve(
+            workspace=arguments["workspace"],
+            decision=arguments["decision"],
+            note=arguments.get("note"),
+        )
+    raise KeyError(f"Unknown MCP tool: {name!r}")
+
+
+def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Process a single JSON-RPC 2.0 request/notification dict and return a response dict (or None)."""
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if not isinstance(method, str):
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: missing method"},
+        }
+
+    # Notifications (no id) produce no response
+    if method == "notifications/initialized" or req_id is None:
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"tools": TOOL_DEFINITIONS},
+        }
+
+    if method == "tools/call":
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'name' is required"},
+            }
+        tool_name = params["name"]
+        tool_args = params.get("arguments") or {}
+        if not isinstance(tool_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+            }
+        try:
+            result = _dispatch_tool(tool_name, tool_args)
+        except KeyError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": str(exc)},
+            }
+        except Exception as exc:
+            err_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(err_result, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                "isError": not bool(result.get("ok", False)),
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio(stdin_stream: TextIO | None = None, stdout_stream: TextIO | None = None) -> int:
+    """Run line-delimited JSON-RPC 2.0 MCP server loop over stdio.
+
+    When using the process's real stdout, duplicates fd 1 for JSON-RPC frames and redirects
+    fd 1 to stderr so Blender C++ log output never corrupts the JSON-RPC stream.
+    """
+    in_stream = stdin_stream if stdin_stream is not None else sys.stdin
+    owned_out_stream: TextIO | None = None
+
+    if stdout_stream is not None:
+        out_stream = stdout_stream
+    else:
+        sys.stdout.flush()
+        orig_stdout_fd = os.dup(1)
+        os.dup2(2, 1)
+        owned_out_stream = os.fdopen(orig_stdout_fd, "w", encoding="utf-8", buffering=1)
+        out_stream = owned_out_stream
+
+    try:
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                out_stream.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                out_stream.flush()
+                continue
+
+            if not isinstance(msg, dict):
+                continue
+
+            resp = handle_jsonrpc_message(msg)
+            if resp is not None:
+                out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                out_stream.flush()
+    finally:
+        if owned_out_stream is not None:
+            owned_out_stream.close()
+
+    return 0
+
+
+def main() -> int:
+    return serve_stdio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

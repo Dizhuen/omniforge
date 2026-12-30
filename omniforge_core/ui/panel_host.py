@@ -1,4 +1,4 @@
-"""Blender 5.3.1 UI panel with mtime-cached JSON reads, Approval Gate actions, and snapshots."""
+"""Blender 5.3.1 UI panel with mtime-cached JSON reads, Stage-Gate progress, playbook selector, and Approval Gate."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..kernel.playbooks import STAGE_ORDER
+
 try:
     import bpy  # type: ignore
 except ImportError:  # pragma: no cover
@@ -16,6 +18,13 @@ except ImportError:  # pragma: no cover
 
 _LOGGER = logging.getLogger(__name__)
 STAT_RECHECK_INTERVAL_SEC = 0.5
+
+PLAYBOOK_ENUM_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("environment_modular", "Modular Environment", "City blocks, streets, and exterior modular environments"),
+    ("hero_prop", "Hero Prop", "Detailed standalone hero assets and studio lookdev"),
+    ("parametric_cad", "Parametric CAD", "Manifold printable mechanical parts and enclosures"),
+    ("default_5stage", "Default 5-Stage", "Baseline 5-stage 3D production pipeline"),
+)
 
 
 @dataclass
@@ -88,6 +97,8 @@ def _default_forge_dir() -> Path:
 def update_approval_gate_decision(
     forge_dir: Path,
     decision: str,
+    *,
+    note: str | None = None,
 ) -> dict[str, Any]:
     """Atomically record an 'approved' or 'rejected' decision in .forge/approval_gate.json."""
     if decision not in ("approved", "rejected"):
@@ -100,12 +111,79 @@ def update_approval_gate_decision(
     payload = json.loads(gate_path.read_text(encoding="utf-8"))
     payload["status"] = decision
     payload["decided_at"] = time.time()
+    if note is not None:
+        payload["note"] = str(note)
 
     tmp = gate_path.parent / ".approval_gate.json.tmp"
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(gate_path)
     _UI_JSON_CACHE.invalidate(gate_path)
     return payload
+
+
+def _stage_status_icon(status: str, is_current: bool) -> str:
+    if status == "PASSED":
+        return "CHECKMARK"
+    if status == "FAILED":
+        return "ERROR"
+    if is_current:
+        return "PLAY"
+    return "TIME"
+
+
+def draw_omniforge_panel(layout, context, *, forge_dir: Path | None = None) -> None:
+    """Shared panel layout renderer (callable from OMNIFORGE_PT_main_panel.draw and tests)."""
+    fdir = forge_dir or _default_forge_dir()
+
+    col = layout.column(align=True)
+    col.label(text="Kernel: Blender 5.3.1")
+    scene = getattr(context, "scene", None)
+    if scene is not None and hasattr(scene, "omniforge_playbook_id"):
+        col.prop(scene, "omniforge_playbook_id", text="Playbook")
+
+    col.operator("omniforge.create_snapshot", icon="FILE_TICK")
+    col.operator("omniforge.rollback_snapshot", icon="LOOP_BACK")
+    col.operator("omniforge.purge_orphans", icon="TRASH")
+    col.operator("omniforge.inspect_scene", icon="RENDER_STILL")
+
+    sg = _UI_JSON_CACHE.get(fdir / "stage_gate_state.json")
+    if sg and isinstance(sg.get("stage_statuses"), dict):
+        sbox = layout.box()
+        sbox.label(text=f"Stage-Gate ({sg.get('playbook_id', '-')})", icon="SEQUENCE")
+        cur_stage = sg.get("current_stage", "")
+        statuses = sg["stage_statuses"]
+        for st_name in STAGE_ORDER:
+            st_val = str(statuses.get(st_name, "PENDING"))
+            sbox.label(
+                text=f"{st_name}: {st_val}",
+                icon=_stage_status_icon(st_val, st_name == cur_stage),
+            )
+
+    if bpy is not None:
+        forge_cols = [
+            c.name for c in bpy.data.collections if c.name.startswith("forge::step::")
+        ]
+        box = layout.box()
+        box.label(text=f"Step Collections ({len(forge_cols)})")
+        for cname in forge_cols[:8]:
+            box.label(text=cname, icon="OUTLINER_COLLECTION")
+
+    jm = _UI_JSON_CACHE.get(fdir / "job_manifest.json")
+    if jm and "summary" in jm:
+        s = jm["summary"]
+        jbox = layout.box()
+        jbox.label(text="Job Manifest", icon="CONSOLE")
+        jbox.label(text=f"Total: {s.get('total', 0)} | GPU Offload: {s.get('gpu_offload_count', 0)}")
+        jbox.label(text=f"Parallel DAG: {s.get('parallel_dag', 0)} | Stateful: {s.get('sequential_stateful', 0)}")
+
+    ag = _UI_JSON_CACHE.get(fdir / "approval_gate.json")
+    if ag:
+        abox = layout.box()
+        abox.label(text=f"Approval Gate: {ag.get('status', 'UNKNOWN')}", icon="CHECKMARK")
+        abox.label(text=f"Stage: {ag.get('stage_name', '-')}")
+        row = abox.row(align=True)
+        row.operator("omniforge.approve_gate", icon="CHECKMARK")
+        row.operator("omniforge.reject_gate", icon="CANCEL")
 
 
 if bpy is not None:
@@ -155,6 +233,26 @@ if bpy is not None:
             return {"FINISHED"}
 
 
+    class OMNIFORGE_OT_inspect_scene(bpy.types.Operator):
+        bl_idname = "omniforge.inspect_scene"
+        bl_label = "Inspect Scene"
+        bl_description = "Run a fast render_inspect preview into .forge/exports/gui_inspect/"
+
+        def execute(self, context):
+            from ..qa.render_inspect import render_inspect
+
+            out_dir = _default_forge_dir() / "exports" / "gui_inspect"
+            res = render_inspect(
+                out_dir,
+                mode="hero_shot",
+                engine="BLENDER_WORKBENCH",
+                resolution=(256, 256),
+                bpy_mod=bpy,
+            )
+            self.report({"INFO"}, f"Rendered {len(res.image_paths)} inspection view(s) to {out_dir}")
+            return {"FINISHED"}
+
+
     class OMNIFORGE_OT_approve_gate(bpy.types.Operator):
         bl_idname = "omniforge.approve_gate"
         bl_label = "Approve Stage"
@@ -193,45 +291,14 @@ if bpy is not None:
         bl_category = "OmniForge"
 
         def draw(self, context):
-            layout = self.layout
-            forge_dir = _default_forge_dir()
-
-            col = layout.column(align=True)
-            col.label(text="Kernel: Blender 5.3.1")
-            col.operator("omniforge.create_snapshot", icon="FILE_TICK")
-            col.operator("omniforge.rollback_snapshot", icon="LOOP_BACK")
-            col.operator("omniforge.purge_orphans", icon="TRASH")
-
-            forge_cols = [
-                c.name for c in bpy.data.collections if c.name.startswith("forge::step::")
-            ]
-            box = layout.box()
-            box.label(text=f"Step Collections ({len(forge_cols)})")
-            for cname in forge_cols[:8]:
-                box.label(text=cname, icon="OUTLINER_COLLECTION")
-
-            jm = _UI_JSON_CACHE.get(forge_dir / "job_manifest.json")
-            if jm and "summary" in jm:
-                s = jm["summary"]
-                jbox = layout.box()
-                jbox.label(text="Job Manifest", icon="CONSOLE")
-                jbox.label(text=f"Total: {s.get('total', 0)} | GPU Offload: {s.get('gpu_offload_count', 0)}")
-                jbox.label(text=f"Parallel DAG: {s.get('parallel_dag', 0)} | Stateful: {s.get('sequential_stateful', 0)}")
-
-            ag = _UI_JSON_CACHE.get(forge_dir / "approval_gate.json")
-            if ag:
-                abox = layout.box()
-                abox.label(text=f"Approval Gate: {ag.get('status', 'UNKNOWN')}", icon="CHECKMARK")
-                abox.label(text=f"Stage: {ag.get('stage_name', '-')}")
-                row = abox.row(align=True)
-                row.operator("omniforge.approve_gate", icon="CHECKMARK")
-                row.operator("omniforge.reject_gate", icon="CANCEL")
+            draw_omniforge_panel(self.layout, context)
 
 
     _CLASSES = (
         OMNIFORGE_OT_create_snapshot,
         OMNIFORGE_OT_rollback_snapshot,
         OMNIFORGE_OT_purge_orphans,
+        OMNIFORGE_OT_inspect_scene,
         OMNIFORGE_OT_approve_gate,
         OMNIFORGE_OT_reject_gate,
         OMNIFORGE_PT_main_panel,
@@ -243,6 +310,13 @@ else:  # pragma: no cover
 def register() -> None:
     if bpy is None:
         return
+    if not hasattr(bpy.types.Scene, "omniforge_playbook_id"):
+        bpy.types.Scene.omniforge_playbook_id = bpy.props.EnumProperty(
+            name="Active Playbook",
+            description="Select the active OmniForge Stage-Gate playbook",
+            items=PLAYBOOK_ENUM_ITEMS,
+            default="environment_modular",
+        )
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
 
@@ -252,3 +326,5 @@ def unregister() -> None:
         return
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
+    if hasattr(bpy.types.Scene, "omniforge_playbook_id"):
+        del bpy.types.Scene.omniforge_playbook_id

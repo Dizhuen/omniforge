@@ -54,72 +54,14 @@ class WorkerResult:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _read_single_pid_rss_kb(pid: int) -> int:
-    status_path = Path(f"/proc/{pid}/status")
-    try:
-        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("VmRSS:"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    return int(parts[1])
-    except OSError:
-        return 0
-    return 0
-
-
-def _read_proc_pgid(pid: int) -> int | None:
-    stat_path = Path(f"/proc/{pid}/stat")
-    try:
-        content = stat_path.read_text(encoding="utf-8", errors="ignore")
-        rparen = content.rfind(")")
-        if rparen == -1:
-            return None
-        fields = content[rparen + 2 :].split()
-        # fields[0]=state, fields[1]=ppid, fields[2]=pgrp
-        if len(fields) >= 3:
-            return int(fields[2])
-    except (OSError, ValueError):
-        return None
-    return None
-
-
-def _read_proc_rss_mib(pgid_or_pid: int) -> float:
-    """Sum VmRSS in MiB across the entire process group (PGID) on Linux."""
-    proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return 0.0
-
-    total_kb = 0
-    matched_any = False
-    try:
-        for entry in proc_root.iterdir():
-            name = entry.name
-            if not name.isdigit():
-                continue
-            pid = int(name)
-            pgrp = _read_proc_pgid(pid)
-            if pgrp == pgid_or_pid:
-                matched_any = True
-                total_kb += _read_single_pid_rss_kb(pid)
-    except OSError:
-        pass
-
-    if not matched_any:
-        total_kb = _read_single_pid_rss_kb(pgid_or_pid)
-    return total_kb / 1024.0
-
-
-def _kill_process_tree(proc: subprocess.Popen) -> None:
-    try:
-        if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except (ProcessLookupError, OSError):
-            return
+from .platform_limits import (
+    ProcessResourceGuard,
+    kill_process_tree as _kill_process_tree,
+    read_proc_pgid as _read_proc_pgid,
+    read_proc_rss_mib as _read_proc_rss_mib,
+    read_single_pid_rss_kb as _read_single_pid_rss_kb,
+    wrap_with_bwrap as _wrap_with_bwrap,
+)
 
 
 def compute_sha256(path: Path) -> str:
@@ -163,23 +105,6 @@ def build_workspace_env(forge_dir: Path) -> dict[str, str]:
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
     return env
-
-
-def _wrap_with_bwrap(cmd: list[str], forge_path: Path) -> list[str]:
-    bwrap_bin = shutil.which("bwrap")
-    if not bwrap_bin:
-        raise FileNotFoundError("bubblewrap (bwrap) is not installed on this host")
-    return [
-        bwrap_bin,
-        "--ro-bind", "/", "/",
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--bind", str(forge_path), str(forge_path),
-        "--unshare-net",
-        "--die-with-parent",
-        "--",
-        *cmd,
-    ]
 
 
 def run_cartridge_in_subprocess(
@@ -248,26 +173,29 @@ def run_cartridge_in_subprocess(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    guard = ProcessResourceGuard(proc, max_rss_mib=max_rss_mib)
+    try:
+        while proc.poll() is None:
+            elapsed = time.monotonic() - t0
+            rss = guard.read_rss_mib()
+            if rss > peak_rss:
+                peak_rss = rss
 
-    while proc.poll() is None:
-        elapsed = time.monotonic() - t0
-        rss = _read_proc_rss_mib(proc.pid)
-        if rss > peak_rss:
-            peak_rss = rss
+            if elapsed > timeout_sec:
+                killed_reason = f"TIMEOUT_EXCEEDED ({elapsed:.2f}s > {timeout_sec:.2f}s)"
+                guard.kill()
+                break
 
-        if elapsed > timeout_sec:
-            killed_reason = f"TIMEOUT_EXCEEDED ({elapsed:.2f}s > {timeout_sec:.2f}s)"
-            _kill_process_tree(proc)
-            break
+            if max_rss_mib > 0 and rss > max_rss_mib:
+                killed_reason = f"MEMORY_LIMIT_EXCEEDED ({rss:.1f} MiB > {max_rss_mib:.1f} MiB)"
+                guard.kill()
+                break
 
-        if max_rss_mib > 0 and rss > max_rss_mib:
-            killed_reason = f"MEMORY_LIMIT_EXCEEDED ({rss:.1f} MiB > {max_rss_mib:.1f} MiB)"
-            _kill_process_tree(proc)
-            break
+            time.sleep(poll_interval_sec)
 
-        time.sleep(poll_interval_sec)
-
-    stdout_text, stderr_text = proc.communicate()
+        stdout_text, stderr_text = proc.communicate()
+    finally:
+        guard.close()
     duration = time.monotonic() - t0
 
     if killed_reason:

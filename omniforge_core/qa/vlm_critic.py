@@ -5,6 +5,7 @@ basic pixel-level render sanity checker, and Approval Gate reports.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -304,11 +305,89 @@ class OpenAICompatibleVLMCritic:
         return parse_vlm_verdict_json(str(msg_content), image_paths=image_paths)
 
 
+def compute_images_sha256(image_paths: Sequence[Path]) -> str:
+    """Compute a deterministic SHA-256 digest binding a VLM verdict to specific rendered image(s)."""
+    existing = [Path(p).resolve() for p in image_paths if Path(p).is_file()]
+    if not existing:
+        return hashlib.sha256(b"").hexdigest()
+    if len(existing) == 1:
+        h = hashlib.sha256()
+        h.update(existing[0].read_bytes())
+        return h.hexdigest()
+    parts: list[str] = []
+    for p in sorted(existing, key=lambda x: x.name):
+        ih = hashlib.sha256(p.read_bytes()).hexdigest()
+        parts.append(f"{p.name}:{ih}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def write_vlm_verdict_file(
+    verdict_dir_or_path: str | Path,
+    *,
+    step_id: str,
+    verdict_json: str | dict[str, Any],
+    image_sha256: str,
+    expected_image_sha256: str | None = None,
+) -> tuple[Path, VLMCritiqueVerdict]:
+    """Validate a VLM verdict JSON via parse_vlm_verdict_json and atomically write it with image_sha256 binding.
+
+    Rejects stale verdicts when ``expected_image_sha256`` is provided and does not match ``image_sha256``,
+    and rejects malformed or schema-invalid verdicts.
+    """
+    sha_clean = str(image_sha256).strip().lower()
+    if not sha_clean:
+        raise ValueError("image_sha256 is required to bind a VLM verdict to the current render attempt")
+    if expected_image_sha256 is not None:
+        exp_clean = str(expected_image_sha256).strip().lower()
+        if exp_clean and sha_clean != exp_clean:
+            raise ValueError(
+                f"Stale VLM verdict rejected: image_sha256={sha_clean!r} does not match "
+                f"current attempt image_sha256={exp_clean!r}"
+            )
+
+    raw_text = json.dumps(verdict_json, ensure_ascii=False) if isinstance(verdict_json, dict) else str(verdict_json)
+    parsed = parse_vlm_verdict_json(raw_text)
+    if any(i.category in ("vlm_parse_error", "vlm_schema_error") for i in parsed.issues):
+        raise ValueError(f"Invalid VLM verdict JSON: {parsed.summary}")
+
+    payload = {
+        "step_id": step_id,
+        "image_sha256": sha_clean,
+        "submitted_at": time.time(),
+        "passed": parsed.passed,
+        "severity": parsed.severity,
+        "summary": parsed.summary,
+        "issues": [
+            {
+                "category": iss.category,
+                "severity": iss.severity,
+                "description": iss.description,
+                "suggested_fix": iss.suggested_fix,
+            }
+            for iss in parsed.issues
+        ],
+    }
+
+    dest = Path(verdict_dir_or_path).resolve()
+    if dest.suffix.lower() == ".json":
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        target = dest
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+        target = dest / f"{step_id}.json"
+
+    tmp = target.parent / f".{target.name}.tmp"
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(target)
+    return target, parsed
+
+
 class FileBackedVLMCritic:
     """Adapter allowing an external orchestrator agent to supply a VLM verdict via JSON file."""
 
-    def __init__(self, verdict_path_or_dir: str | Path):
+    def __init__(self, verdict_path_or_dir: str | Path, *, require_image_sha256: bool = False):
         self.path = Path(verdict_path_or_dir).resolve()
+        self.require_image_sha256 = bool(require_image_sha256)
 
     def __call__(
         self,
@@ -331,7 +410,42 @@ class FileBackedVLMCritic:
                 ),
                 image_paths=tuple(str(p) for p in image_paths),
             )
-        return parse_vlm_verdict_json(target.read_text(encoding="utf-8"), image_paths=image_paths)
+        raw_text = target.read_text(encoding="utf-8")
+        try:
+            raw_obj = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return parse_vlm_verdict_json(raw_text, image_paths=image_paths)
+
+        if isinstance(raw_obj, dict) and (self.require_image_sha256 or "image_sha256" in raw_obj):
+            provided_sha = str(raw_obj.get("image_sha256", "")).strip().lower()
+            actual_sha = compute_images_sha256(image_paths)
+            indiv_shas = {
+                hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                for p in image_paths
+                if Path(p).is_file()
+            }
+            if not provided_sha or (provided_sha != actual_sha and provided_sha not in indiv_shas):
+                return VLMCritiqueVerdict(
+                    passed=False,
+                    severity="critical",
+                    summary=(
+                        f"Stale VLM verdict rejected for {step_id}: "
+                        f"verdict image_sha256={provided_sha!r} != current render {actual_sha!r}"
+                    ),
+                    issues=(
+                        CritiqueIssue(
+                            category="vlm_stale_verdict",
+                            severity="critical",
+                            description=(
+                                f"Verdict image_sha256={provided_sha!r} does not match "
+                                f"current render attempt {actual_sha!r}"
+                            ),
+                            suggested_fix="Inspect the newly rendered images and submit a fresh verdict with the current image_sha256.",
+                        ),
+                    ),
+                    image_paths=tuple(str(p) for p in image_paths),
+                )
+        return parse_vlm_verdict_json(raw_text, image_paths=image_paths)
 
 
 def _decode_png_stats(path: Path) -> dict[str, float]:

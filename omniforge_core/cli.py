@@ -1,0 +1,554 @@
+"""Unified CLI facade and reusable session API for OmniForge (Blender 5.3.1)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .assets.fetcher import PolyHavenFetcher  # noqa: F401
+from .assets.normalizer import normalize_and_pack_asset_blend  # noqa: F401
+from .compat.compat_53 import save_atomic_compressed_blend
+from .kernel.context_builder import (
+    build_stage1_routing_context,
+    build_stage2_codegen_context,
+)
+from .kernel.contracts import load_cartridge_contract
+from .kernel.playbooks import (
+    DEFAULT_PLAYBOOKS_DIR,
+    STAGE_ORDER,
+    PlaybookSpec,
+    build_default_playbook,
+    select_playbook,
+)
+from .kernel.runner import ForgeRunner, StepSpec, execute_deferred_gpu_jobs
+from .kernel.stage_gate import StageGateMachine, StageGateViolationError
+from .packaging import build_blender_extension_zip
+from .qa.vlm_critic import (
+    FileBackedVLMCritic,
+    compute_images_sha256,
+    write_vlm_verdict_file,
+)
+from .sandbox.job_manifest import read_job_manifest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LIBRARY_DIR = REPO_ROOT / "library"
+
+_ENGINE_ALIASES = {
+    "WORKBENCH": "BLENDER_WORKBENCH",
+    "BLENDER_WORKBENCH": "BLENDER_WORKBENCH",
+    "CYCLES": "CYCLES",
+    "EEVEE": "BLENDER_EEVEE",
+    "BLENDER_EEVEE": "BLENDER_EEVEE",
+}
+
+
+def _forge_dir(workspace: str | Path) -> Path:
+    ws = Path(workspace).resolve()
+    return ws if ws.name == ".forge" else (ws / ".forge")
+
+
+def _session_path(forge_dir: Path) -> Path:
+    return forge_dir / "session.json"
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp"
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _load_session_playbook(forge_dir: Path) -> tuple[dict[str, Any], PlaybookSpec]:
+    session = _read_json_if_exists(_session_path(forge_dir)) or {}
+    pb_id = session.get("playbook_id")
+    if pb_id:
+        pb = select_playbook("", explicit_id=str(pb_id), playbooks_dir=DEFAULT_PLAYBOOKS_DIR)
+    else:
+        pb = build_default_playbook()
+    return session, pb
+
+
+def _resolve_cartridge_dir(raw_ref: str, *, workspace: Path | None = None) -> Path:
+    p = Path(raw_ref)
+    if p.is_dir():
+        return p.resolve()
+    if workspace is not None:
+        ws_candidate = (workspace / raw_ref).resolve()
+        if ws_candidate.is_dir():
+            return ws_candidate
+    lib_candidate = (DEFAULT_LIBRARY_DIR / raw_ref).resolve()
+    if lib_candidate.is_dir():
+        return lib_candidate
+    index_path = DEFAULT_LIBRARY_DIR / "index.json"
+    if index_path.is_file():
+        raw_idx = json.loads(index_path.read_text(encoding="utf-8"))
+        entries = raw_idx.get("cartridges", raw_idx) if isinstance(raw_idx, dict) else raw_idx
+        for item in entries:
+            if item.get("id") == raw_ref:
+                rel = item.get("path", raw_ref)
+                cand = (DEFAULT_LIBRARY_DIR / rel).resolve()
+                if cand.is_dir():
+                    return cand
+                cand2 = (REPO_ROOT / rel).resolve()
+                if cand2.is_dir():
+                    return cand2
+    raise FileNotFoundError(f"Cartridge directory not found for {raw_ref!r}")
+
+
+def cmd_init(
+    workspace: str | Path,
+    task: str,
+    *,
+    playbook_id: str | None = None,
+) -> dict[str, Any]:
+    """Select playbook, initialize .forge/, and persist session state."""
+    fdir = _forge_dir(workspace)
+    fdir.mkdir(parents=True, exist_ok=True)
+    pb = select_playbook(task, explicit_id=playbook_id, playbooks_dir=DEFAULT_PLAYBOOKS_DIR)
+    fsm = StageGateMachine(fdir, playbook=pb, resume=False)
+
+    session_payload = {
+        "schema_version": "1.0",
+        "workspace": str(fdir.parent),
+        "forge_dir": str(fdir),
+        "task": task,
+        "playbook_id": pb.id,
+        "playbook_name": pb.name,
+        "playbook_description": pb.description,
+        "created_at": time.time(),
+        "active_blend": None,
+    }
+    _write_json_atomic(_session_path(fdir), session_payload)
+
+    return {
+        "ok": True,
+        "workspace": str(fdir.parent),
+        "forge_dir": str(fdir),
+        "playbook_id": pb.id,
+        "playbook_name": pb.name,
+        "playbook_description": pb.description,
+        "current_stage": fsm.current_stage,
+        "stages": {st: pb.policy_for(st).to_prompt_dict() for st in STAGE_ORDER},
+    }
+
+
+def cmd_context(
+    workspace: str | Path,
+    stage: str,
+    *,
+    cartridge: str | None = None,
+    library_index_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build Stage 1 routing context and optional Stage 2 codegen context from context_builder.py."""
+    fdir = _forge_dir(workspace)
+    session, pb = _load_session_playbook(fdir)
+    if stage not in STAGE_ORDER:
+        raise ValueError(f"Unknown stage {stage!r}; expected one of {STAGE_ORDER}")
+
+    idx_path = Path(library_index_path).resolve() if library_index_path else (DEFAULT_LIBRARY_DIR / "index.json")
+    stage1_text = build_stage1_routing_context(idx_path)
+
+    stage2_text: str | None = None
+    resolved_cartridge_id: str | None = None
+    if cartridge:
+        cdir = _resolve_cartridge_dir(cartridge, workspace=fdir.parent)
+        contract = load_cartridge_contract(cdir)
+        resolved_cartridge_id = contract.id
+        stage2_text = build_stage2_codegen_context(
+            contract,
+            scene_context={"workspace": str(fdir.parent), "task": session.get("task", "")},
+            active_stage=stage,
+            playbook=pb,
+        )
+
+    return {
+        "ok": True,
+        "playbook_id": pb.id,
+        "playbook_name": pb.name,
+        "stage": stage,
+        "stage_policy": pb.policy_for(stage).to_prompt_dict(),
+        "stage1_routing_context": stage1_text,
+        "cartridge_id": resolved_cartridge_id,
+        "stage2_codegen_context": stage2_text,
+    }
+
+
+def _parse_steps_list(raw_steps: list[dict[str, Any]], *, workspace: Path) -> list[StepSpec]:
+    specs: list[StepSpec] = []
+    for item in raw_steps:
+        cdir = _resolve_cartridge_dir(str(item["cartridge_dir"]), workspace=workspace)
+        res_raw = item.get("render_resolution", [384, 384])
+        specs.append(
+            StepSpec(
+                step_id=str(item["step_id"]),
+                cartridge_dir=cdir,
+                params=dict(item.get("params", {})),
+                depends_on=tuple(str(d) for d in item.get("depends_on", ())),
+                seed=int(item.get("seed", 0)),
+                render_inspect_mode=item.get("render_inspect_mode"),
+                render_engine=_ENGINE_ALIASES.get(
+                    str(item.get("render_engine", "BLENDER_WORKBENCH")).upper(),
+                    str(item.get("render_engine", "BLENDER_WORKBENCH")),
+                ),
+                render_resolution=(int(res_raw[0]), int(res_raw[1])),
+                estimated_scene_mib=float(item.get("estimated_scene_mib", 0.0)),
+                required_table_keys=tuple(str(k) for k in item.get("required_table_keys", ())),
+                printable_cad_override=bool(item.get("printable_cad_override", False)),
+                task_goal=str(item.get("task_goal", "")),
+            )
+        )
+    return specs
+
+
+def cmd_run_stage(
+    workspace: str | Path,
+    stage: str,
+    steps: list[dict[str, Any]],
+    *,
+    blend_path: str | Path | None = None,
+    out_blend: str | Path | None = None,
+    out_glb: str | Path | None = None,
+    vlm_verdict_path: str | Path | None = None,
+    render_engine: str = "WORKBENCH",
+    vm_strict_mode: bool = False,
+    bpy_mod=None,
+) -> dict[str, Any]:
+    """Execute one Stage-Gate stage via StageGateMachine and return structured JSON report."""
+    fdir = _forge_dir(workspace)
+    fdir.mkdir(parents=True, exist_ok=True)
+    session, pb = _load_session_playbook(fdir)
+    fsm = StageGateMachine(fdir, playbook=pb, resume=True)
+
+    engine = _ENGINE_ALIASES.get(str(render_engine).upper())
+    if engine is None:
+        raise ValueError(f"Unsupported render_engine {render_engine!r}; expected WORKBENCH or CYCLES")
+
+    step_specs = _parse_steps_list(steps, workspace=fdir.parent)
+
+    needs_bpy = stage != "PLAN_BUDGET" or blend_path is not None or out_blend is not None or out_glb is not None
+    if needs_bpy and bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    if bpy_mod is not None:
+        in_blend = Path(blend_path).resolve() if blend_path else (
+            Path(session["active_blend"]) if session.get("active_blend") and Path(session["active_blend"]).is_file() else None
+        )
+        if in_blend is not None and in_blend.is_file():
+            bpy_mod.ops.wm.open_mainfile(filepath=str(in_blend))
+        else:
+            bpy_mod.ops.wm.read_factory_settings(use_empty=True)
+
+    critic = None
+    if vlm_verdict_path is not None:
+        critic = FileBackedVLMCritic(vlm_verdict_path, require_image_sha256=False)
+    elif (fdir / "vlm_verdicts").is_dir():
+        verdict_files = list((fdir / "vlm_verdicts").glob("*.json"))
+        if verdict_files:
+            critic = FileBackedVLMCritic(fdir / "vlm_verdicts", require_image_sha256=True)
+
+    runner = ForgeRunner(
+        forge_dir=fdir,
+        python_executable=sys.executable,
+        vm_strict_mode=vm_strict_mode,
+    )
+
+    try:
+        rec = fsm.run_stage(
+            stage,
+            step_specs,
+            runner=runner,
+            bpy_mod=bpy_mod,
+            vlm_critic=critic,
+            render_engine=engine,
+            save_final_blend_path=out_blend if stage == "POLISH_EXPORT" else None,
+            export_scene_glb_path=out_glb if stage == "POLISH_EXPORT" else None,
+        )
+    except StageGateViolationError as exc:
+        return {
+            "ok": False,
+            "violation": True,
+            "stage": exc.stage,
+            "step_id": exc.step_id,
+            "reason": exc.reason,
+            "error": str(exc),
+            "stage_statuses": dict(fsm.stage_statuses),
+        }
+
+    saved_blend: str | None = None
+    if rec.ok and bpy_mod is not None:
+        target_blend = Path(out_blend).resolve() if out_blend else (fdir / "active_scene.blend")
+        save_atomic_compressed_blend(target_blend, bpy_mod=bpy_mod)
+        saved_blend = str(target_blend)
+        session["active_blend"] = saved_blend
+        _write_json_atomic(_session_path(fdir), session)
+
+    inspect_images = [str(p) for p in rec.inspect_result.image_paths] if rec.inspect_result else []
+    image_sha256 = (
+        compute_images_sha256(rec.inspect_result.image_paths)
+        if rec.inspect_result and rec.inspect_result.image_paths
+        else None
+    )
+
+    return {
+        "ok": rec.ok,
+        "violation": False,
+        "stage": rec.stage,
+        "playbook_id": pb.id,
+        "current_stage": fsm.current_stage,
+        "stage_statuses": dict(fsm.stage_statuses),
+        "gate_errors": list(rec.gate_errors),
+        "gate_metrics": rec.gate_metrics,
+        "steps": [
+            {
+                "step_id": r.step_id,
+                "ok": r.ok,
+                "attempts": r.attempts,
+                "deferred_to_gpu_host": r.deferred_to_gpu_host,
+                "error": r.error or None,
+                "data_table_path": str(r.worker_result.data_table_path)
+                if r.worker_result and r.worker_result.data_table_path
+                else None,
+            }
+            for r in rec.step_reports
+        ],
+        "inspect_images": inspect_images,
+        "image_sha256": image_sha256,
+        "vlm_verdict": (
+            {
+                "passed": rec.vlm_verdict.passed,
+                "severity": rec.vlm_verdict.severity,
+                "summary": rec.vlm_verdict.summary,
+            }
+            if rec.vlm_verdict
+            else None
+        ),
+        "saved_blend": saved_blend,
+        "exported_glb": str(rec.exported_glb_path) if rec.exported_glb_path else None,
+        "approval_gate": str(rec.approval_gate_path) if rec.approval_gate_path else None,
+    }
+
+
+def cmd_submit_vlm_verdict(
+    workspace: str | Path,
+    *,
+    step_id: str,
+    verdict_json: str | dict[str, Any],
+    image_sha256: str,
+) -> dict[str, Any]:
+    """Validate and atomically write a VLM verdict bound to the current render attempt's image_sha256."""
+    fdir = _forge_dir(workspace)
+    vlm_state = _read_json_if_exists(fdir / "vlm_state.json")
+    expected_sha: str | None = None
+    if vlm_state and isinstance(vlm_state, dict):
+        expected_sha = vlm_state.get("image_sha256")
+
+    try:
+        dest_path, parsed = write_vlm_verdict_file(
+            fdir / "vlm_verdicts",
+            step_id=step_id,
+            verdict_json=verdict_json,
+            image_sha256=image_sha256,
+            expected_image_sha256=expected_sha,
+        )
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "step_id": step_id,
+            "error": str(exc),
+            "expected_image_sha256": expected_sha,
+        }
+
+    return {
+        "ok": True,
+        "step_id": step_id,
+        "verdict_path": str(dest_path),
+        "image_sha256": image_sha256,
+        "passed": parsed.passed,
+        "severity": parsed.severity,
+        "summary": parsed.summary,
+    }
+
+
+def cmd_status(workspace: str | Path) -> dict[str, Any]:
+    """Return full status of the 5 stages, job_manifest.json, and approval_gate.json."""
+    fdir = _forge_dir(workspace)
+    return {
+        "ok": True,
+        "workspace": str(fdir.parent),
+        "forge_dir": str(fdir),
+        "session": _read_json_if_exists(_session_path(fdir)),
+        "stage_gate_state": _read_json_if_exists(fdir / "stage_gate_state.json"),
+        "job_manifest": read_job_manifest(fdir),
+        "approval_gate": _read_json_if_exists(fdir / "approval_gate.json"),
+        "vlm_state": _read_json_if_exists(fdir / "vlm_state.json"),
+    }
+
+
+def cmd_approve(
+    workspace: str | Path,
+    decision: str,
+    *,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Atomically record an approval or rejection decision in .forge/approval_gate.json."""
+    if decision not in ("approved", "rejected"):
+        raise ValueError(f"Invalid gate decision: {decision!r}")
+    fdir = _forge_dir(workspace)
+    gate_path = (fdir / "approval_gate.json").resolve()
+    if not gate_path.is_file():
+        raise FileNotFoundError(f"Approval gate file not found: {gate_path}")
+    payload = json.loads(gate_path.read_text(encoding="utf-8"))
+    payload["status"] = decision
+    payload["decided_at"] = time.time()
+    if note is not None:
+        payload["note"] = str(note)
+    _write_json_atomic(gate_path, payload)
+    # Invalidate panel_host cache only if panel_host is already loaded in this process
+    panel_mod = sys.modules.get("omniforge_core.ui.panel_host")
+    if panel_mod is not None and hasattr(panel_mod, "_UI_JSON_CACHE"):
+        panel_mod._UI_JSON_CACHE.invalidate(gate_path)
+    return {
+        "ok": True,
+        "approval_gate": payload,
+    }
+
+
+def cmd_execute_deferred(
+    workspace: str | Path,
+    *,
+    host: str = "gpu_host",
+    device_preference: str = "AUTO",
+) -> dict[str, Any]:
+    """Execute deferred GPU jobs from .forge/job_manifest.json."""
+    return execute_deferred_gpu_jobs(
+        workspace,
+        device_preference=device_preference,
+        target_host=host,
+        python_executable=sys.executable,
+    )
+
+
+def cmd_build_extension(
+    out_zip: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build and validate the Blender Extension .zip package."""
+    root = Path(repo_root).resolve() if repo_root else REPO_ROOT
+    return build_blender_extension_zip(root, out_zip, verify_import=True, python_executable=sys.executable)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m omniforge_core.cli",
+        description="OmniForge unified CLI facade (Blender 5.3.1)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Select playbook and initialize .forge/ session")
+    p_init.add_argument("--workspace", required=True)
+    p_init.add_argument("--task", required=True)
+    p_init.add_argument("--playbook", default=None)
+
+    p_ctx = sub.add_parser("context", help="Build Stage 1 / Stage 2 AI context")
+    p_ctx.add_argument("--workspace", required=True)
+    p_ctx.add_argument("--stage", required=True, choices=list(STAGE_ORDER))
+    p_ctx.add_argument("--cartridge", default=None)
+
+    p_run = sub.add_parser("run-stage", help="Execute a Stage-Gate stage")
+    p_run.add_argument("--workspace", required=True)
+    p_run.add_argument("--stage", required=True, choices=list(STAGE_ORDER))
+    p_run.add_argument("--steps-json", required=True)
+    p_run.add_argument("--blend", default=None)
+    p_run.add_argument("--out-blend", default=None)
+    p_run.add_argument("--out-glb", default=None)
+    p_run.add_argument("--vlm-verdict", default=None)
+    p_run.add_argument("--render-engine", default="WORKBENCH", choices=["WORKBENCH", "CYCLES", "BLENDER_WORKBENCH"])
+    p_run.add_argument("--vm-strict", action="store_true")
+
+    p_status = sub.add_parser("status", help="Show 5-stage FSM, job manifest, and approval gate status")
+    p_status.add_argument("--workspace", required=True)
+
+    p_approve = sub.add_parser("approve", help="Approve or reject .forge/approval_gate.json")
+    p_approve.add_argument("--workspace", required=True)
+    p_approve.add_argument("--decision", required=True, choices=["approved", "rejected"])
+    p_approve.add_argument("--note", default=None)
+
+    p_def = sub.add_parser("execute-deferred", help="Execute deferred GPU jobs from job_manifest.json")
+    p_def.add_argument("--workspace", required=True)
+    p_def.add_argument("--host", default="gpu_host")
+    p_def.add_argument("--device", default="AUTO", choices=["AUTO", "CPU", "GPU"])
+
+    p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
+    p_ext.add_argument("--out", required=True)
+    p_ext.add_argument("--repo-root", default=None)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    sys.stdout.flush()
+    orig_stdout_fd = os.dup(1)
+    os.dup2(2, 1)
+    json_out = os.fdopen(orig_stdout_fd, "w", encoding="utf-8")
+
+    try:
+        if args.command == "init":
+            res = cmd_init(args.workspace, args.task, playbook_id=args.playbook)
+        elif args.command == "context":
+            res = cmd_context(args.workspace, args.stage, cartridge=args.cartridge)
+        elif args.command == "run-stage":
+            steps_raw = json.loads(Path(args.steps_json).read_text(encoding="utf-8"))
+            if not isinstance(steps_raw, list):
+                raise ValueError("--steps-json must contain a JSON array of step specs")
+            res = cmd_run_stage(
+                args.workspace,
+                args.stage,
+                steps_raw,
+                blend_path=args.blend,
+                out_blend=args.out_blend,
+                out_glb=args.out_glb,
+                vlm_verdict_path=args.vlm_verdict,
+                render_engine=args.render_engine,
+                vm_strict_mode=bool(args.vm_strict),
+            )
+        elif args.command == "status":
+            res = cmd_status(args.workspace)
+        elif args.command == "approve":
+            res = cmd_approve(args.workspace, args.decision, note=args.note)
+        elif args.command == "execute-deferred":
+            res = cmd_execute_deferred(args.workspace, host=args.host, device_preference=args.device)
+        elif args.command == "build-extension":
+            res = cmd_build_extension(args.out, repo_root=args.repo_root)
+        else:
+            raise ValueError(f"Unknown command: {args.command}")
+    except Exception as exc:
+        err_payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        json_out.write(json.dumps(err_payload, indent=2, ensure_ascii=False) + "\n")
+        json_out.flush()
+        return 1
+    else:
+        json_out.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
+        json_out.flush()
+        return 0 if res.get("ok", False) else 1
+    finally:
+        json_out.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
