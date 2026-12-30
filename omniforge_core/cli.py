@@ -596,6 +596,72 @@ def cmd_inspect_clay_macro(
     }
 
 
+
+def cmd_director_init(
+    workspace: str | Path,
+    blueprint_json: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Register and validate a SceneBlueprint JSON in a SceneDirector workspace."""
+    from .director import SceneBlueprint, SceneDirector, load_blueprint
+
+    bp_path = Path(blueprint_json)
+    if bp_path.is_file():
+        bp = load_blueprint(bp_path)
+    else:
+        raw = json.loads(str(blueprint_json))
+        bp = SceneBlueprint.from_dict(raw)
+    director = SceneDirector(workspace, repo_root=repo_root, resume=True)
+    return director.register_blueprint(bp)
+
+
+def cmd_director_greybox(
+    workspace: str | Path,
+    *,
+    vlm_verdict_path: str | Path | None = None,
+    render_engine: str = "BLENDER_WORKBENCH",
+    resolution: tuple[int, int] = (384, 384),
+    samples: int = 16,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build and inspect a Greybox layout scene from the registered SceneBlueprint."""
+    from .director import SceneDirector
+    from .qa.vlm_critic import FileBackedVLMCritic, VLMCritiqueVerdict, parse_vlm_verdict_json
+
+    director = SceneDirector(workspace, repo_root=repo_root, resume=True)
+    if vlm_verdict_path is not None:
+        vp = Path(vlm_verdict_path).resolve()
+        if vp.is_file():
+            raw_text = vp.read_text(encoding="utf-8")
+            def _static_critic(step_id: str, image_paths, task_goal: str) -> VLMCritiqueVerdict:
+                return parse_vlm_verdict_json(raw_text)
+            critic = _static_critic
+        else:
+            critic = FileBackedVLMCritic(vp, require_image_sha256=True)
+    else:
+        critic = FileBackedVLMCritic(director.director_dir / "vlm_verdicts", require_image_sha256=True)
+
+    return director.build_greybox(
+        vlm_critic=critic,
+        render_engine=_normalize_engine(render_engine),
+        resolution=resolution,
+        samples=samples,
+    )
+
+
+def cmd_director_status(
+    workspace: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return SceneDirector macro-phase statuses and BOM registry summary."""
+    from .director import SceneDirector
+
+    director = SceneDirector(workspace, repo_root=repo_root, resume=True)
+    return director.status()
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -682,6 +748,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cm.add_argument("--samples", type=int, default=16)
     p_cm.add_argument("--focus-object", action="append", default=None)
     p_cm.add_argument("--no-contact-sheet", action="store_true")
+
+    p_dinit = sub.add_parser("director-init", help="Register a SceneBlueprint JSON in SceneDirector")
+    p_dinit.add_argument("--workspace", required=True)
+    p_dinit.add_argument("--blueprint-json", required=True)
+    p_dinit.add_argument("--repo-root", default=None)
+
+    p_dgb = sub.add_parser("director-greybox", help="Build and inspect Greybox layout from registered blueprint")
+    p_dgb.add_argument("--workspace", required=True)
+    p_dgb.add_argument("--vlm-verdict", default=None)
+    p_dgb.add_argument("--render-engine", default="WORKBENCH", choices=["WORKBENCH", "CYCLES", "BLENDER_WORKBENCH"])
+    p_dgb.add_argument("--resolution", type=int, default=384)
+    p_dgb.add_argument("--samples", type=int, default=16)
+    p_dgb.add_argument("--repo-root", default=None)
+
+    p_dstat = sub.add_parser("director-status", help="Show SceneDirector macro-phase status and BOM registry")
+    p_dstat.add_argument("--workspace", required=True)
+    p_dstat.add_argument("--repo-root", default=None)
 
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
@@ -771,6 +854,19 @@ def main(argv: list[str] | None = None) -> int:
                 focus_objects=args.focus_object,
                 save_contact_sheet=not bool(args.no_contact_sheet),
             )
+        elif args.command == "director-init":
+            res = cmd_director_init(args.workspace, args.blueprint_json, repo_root=args.repo_root)
+        elif args.command == "director-greybox":
+            res = cmd_director_greybox(
+                args.workspace,
+                vlm_verdict_path=args.vlm_verdict,
+                render_engine=args.render_engine,
+                resolution=(args.resolution, args.resolution),
+                samples=args.samples,
+                repo_root=args.repo_root,
+            )
+        elif args.command == "director-status":
+            res = cmd_director_status(args.workspace, repo_root=args.repo_root)
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
         else:

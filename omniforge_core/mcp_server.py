@@ -176,6 +176,31 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["workspace"],
         },
     },
+    {
+        "name": "omniforge_director_init",
+        "description": "Register and validate a SceneBlueprint JSON in a SceneDirector workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "blueprint_json": {"type": "string"},
+                "repo_root": {"type": "string"},
+            },
+            "required": ["workspace", "blueprint_json"],
+        },
+    },
+    {
+        "name": "omniforge_director_status",
+        "description": "Return SceneDirector macro-phase statuses and BOM registry summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "repo_root": {"type": "string"},
+            },
+            "required": ["workspace"],
+        },
+    },
 ]
 
 
@@ -259,6 +284,17 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             samples=int(arguments.get("samples", 16)),
             focus_objects=arguments.get("focus_objects"),
             save_contact_sheet=bool(arguments.get("save_contact_sheet", True)),
+        )
+    if name == "omniforge_director_init":
+        return cli.cmd_director_init(
+            workspace=arguments["workspace"],
+            blueprint_json=arguments["blueprint_json"],
+            repo_root=arguments.get("repo_root"),
+        )
+    if name == "omniforge_director_status":
+        return cli.cmd_director_status(
+            workspace=arguments["workspace"],
+            repo_root=arguments.get("repo_root"),
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 
