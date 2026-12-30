@@ -36,6 +36,12 @@
       "summary": "Modular city quarter with roads, sun light, Geometry Nodes scatter, and kitbashed assets",
       "inputs": ["grid_cols", "grid_rows", "lot_spacing_m", "asset_library_blend"],
       "output_socket": "collection"
+    },
+    {
+      "id": "sky_lookdev_v1",
+      "summary": "Physical Nishita sky World, key sun light, and exposure calibration for LookDev",
+      "inputs": ["sun_elevation_deg", "sun_rotation_deg", "sky_strength", "key_sun_energy", "exposure"],
+      "output_socket": "collection"
     }
   ]
 }

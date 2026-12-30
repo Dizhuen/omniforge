@@ -13,6 +13,7 @@ from ..compat.compat_53 import (
     purge_orphans,
 )
 from .checks import compute_object_world_aabb
+from .contact_sheet import build_contact_sheet
 
 INSPECT_MODES = frozenset({"orbit_4view", "top_down", "hero_shot", "eye_level", "street_showcase"})
 
@@ -24,6 +25,7 @@ class RenderInspectResult:
     image_paths: tuple[Path, ...]
     muted_output_nodes: int
     hidden_helper_objects: int
+    contact_sheet_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,10 @@ class _SceneBounds:
     min_xyz: tuple[float, float, float]
     max_xyz: tuple[float, float, float]
     ground_z: float
+    struct_center: tuple[float, float, float]
+    struct_radius: float
+    struct_min_xyz: tuple[float, float, float]
+    struct_max_xyz: tuple[float, float, float]
 
 
 def _compute_scene_bounds_detailed(objects: Iterable, default_ground_z: float = 0.0) -> _SceneBounds:
@@ -40,7 +46,10 @@ def _compute_scene_bounds_detailed(objects: Iterable, default_ground_z: float = 
 
     min_v = Vector((math.inf, math.inf, math.inf))
     max_v = Vector((-math.inf, -math.inf, -math.inf))
+    s_min_v = Vector((math.inf, math.inf, math.inf))
+    s_max_v = Vector((-math.inf, -math.inf, -math.inf))
     found = False
+    found_struct = False
     ground_top_zs: list[float] = []
 
     for obj in objects:
@@ -51,8 +60,18 @@ def _compute_scene_bounds_detailed(objects: Iterable, default_ground_z: float = 
             continue
         found = True
         omin, omax = aabb
-        if bool(obj.get("forge_ground", False)):
+        is_ground = bool(obj.get("forge_ground", False))
+        if is_ground:
             ground_top_zs.append(float(omax[2]))
+        else:
+            found_struct = True
+            s_min_v.x = min(s_min_v.x, omin[0])
+            s_min_v.y = min(s_min_v.y, omin[1])
+            s_min_v.z = min(s_min_v.z, omin[2])
+            s_max_v.x = max(s_max_v.x, omax[0])
+            s_max_v.y = max(s_max_v.y, omax[1])
+            s_max_v.z = max(s_max_v.z, omax[2])
+
         min_v.x = min(min_v.x, omin[0])
         min_v.y = min(min_v.y, omin[1])
         min_v.z = min(min_v.z, omin[2])
@@ -67,18 +86,37 @@ def _compute_scene_bounds_detailed(objects: Iterable, default_ground_z: float = 
             min_xyz=(-1.0, -1.0, -1.0),
             max_xyz=(1.0, 1.0, 1.0),
             ground_z=default_ground_z,
+            struct_center=(0.0, 0.0, 0.0),
+            struct_radius=2.0,
+            struct_min_xyz=(-1.0, -1.0, -1.0),
+            struct_max_xyz=(1.0, 1.0, 1.0),
         )
 
     center = (min_v + max_v) * 0.5
     radius = max((max_v - min_v).length * 0.5, 0.5)
-    # Use minimum top_z of ground objects near zero or default_ground_z
     gz = min(ground_top_zs) if ground_top_zs else default_ground_z
+
+    if found_struct:
+        s_center = (s_min_v + s_max_v) * 0.5
+        s_radius = max((s_max_v - s_min_v).length * 0.5, 0.5)
+        s_min_xyz = (float(s_min_v.x), float(s_min_v.y), float(s_min_v.z))
+        s_max_xyz = (float(s_max_v.x), float(s_max_v.y), float(s_max_v.z))
+    else:
+        s_center = center
+        s_radius = radius
+        s_min_xyz = (float(min_v.x), float(min_v.y), float(min_v.z))
+        s_max_xyz = (float(max_v.x), float(max_v.y), float(max_v.z))
+
     return _SceneBounds(
         center=(float(center.x), float(center.y), float(center.z)),
         radius=float(radius),
         min_xyz=(float(min_v.x), float(min_v.y), float(min_v.z)),
         max_xyz=(float(max_v.x), float(max_v.y), float(max_v.z)),
         ground_z=gz,
+        struct_center=(float(s_center.x), float(s_center.y), float(s_center.z)),
+        struct_radius=float(s_radius),
+        struct_min_xyz=s_min_xyz,
+        struct_max_xyz=s_max_xyz,
     )
 
 
@@ -96,18 +134,19 @@ def _look_at(cam_obj, target_xyz: tuple[float, float, float]) -> None:
 
 
 def _eye_level_view(bounds: _SceneBounds) -> tuple[str, tuple[float, float, float], tuple[float, float, float], float]:
-    cx, cy, cz = bounds.center
-    min_x, min_y, _ = bounds.min_xyz
-    max_x, max_y, max_z = bounds.max_xyz
-    span_x = max(max_x - min_x, 2.0)
-    span_y = max(max_y - min_y, 2.0)
+    """Frame pedestrian eye-level view strictly from structure bounds (ignoring large ground plane edges)."""
+    scx, scy, scz = bounds.struct_center
+    s_min_x, s_min_y, _ = bounds.struct_min_xyz
+    s_max_x, s_max_y, s_max_z = bounds.struct_max_xyz
+    span_x = max(s_max_x - s_min_x, 2.0)
+    span_y = max(s_max_y - s_min_y, 2.0)
 
     eye_z = bounds.ground_z + 1.7
-    # Position camera at pedestrian eye height looking down the street corridor into the scene
-    cam_x = cx - min(span_x * 0.08, 1.8)
-    cam_y = min_y - max(min(span_y * 0.22, 6.0), 2.5)
-    target_z = max(eye_z + 0.3, min(cz, bounds.ground_z + max(2.4, (max_z - bounds.ground_z) * 0.38)))
-    return ("eye_level", (cam_x, cam_y, eye_z), (cx, cy, target_z), 35.0)
+    # Position camera on the street corridor at pedestrian height just in front of the facades
+    cam_x = scx - min(span_x * 0.08, 1.5)
+    cam_y = s_min_y - max(min(span_y * 0.18, 5.0), 2.5)
+    target_z = max(eye_z + 0.3, min(scz, bounds.ground_z + max(2.6, (s_max_z - bounds.ground_z) * 0.40)))
+    return ("eye_level", (cam_x, cam_y, eye_z), (scx, scy, target_z), 35.0)
 
 
 def _camera_views(
@@ -177,6 +216,7 @@ def render_inspect(
     use_denoising: bool = False,
     target_collection=None,
     ground_z: float = 0.0,
+    save_contact_sheet: bool = False,
     bpy_mod=None,
 ) -> RenderInspectResult:
     """Render kernel-controlled inspection views of the active scene or collection."""
@@ -260,10 +300,20 @@ def render_inspect(
         bpy_mod.data.lights.remove(light_data)
         purge_orphans(bpy_mod=bpy_mod)
 
+    contact_sheet_path: Path | None = None
+    if save_contact_sheet and len(rendered_paths) >= 2:
+        contact_sheet_path = build_contact_sheet(
+            rendered_paths,
+            out_dir / f"inspect_{mode_label}_contact_sheet.png",
+            cols=2,
+            bpy_mod=bpy_mod,
+        )
+
     return RenderInspectResult(
         mode=mode_label,
         engine=engine,
         image_paths=tuple(rendered_paths),
         muted_output_nodes=muted_count,
         hidden_helper_objects=len(hidden_prev),
+        contact_sheet_path=contact_sheet_path,
     )

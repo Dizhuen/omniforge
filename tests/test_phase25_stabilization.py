@@ -678,26 +678,26 @@ def test_worker_rss_watchdog_kills_memory_hog(tmp_path: Path):
     assert res_pgid.ok is False
     assert "MEMORY_LIMIT_EXCEEDED" in res_pgid.killed_reason
     # Confirm child process in the killed PGID is no longer alive
-    if child_pid_file.is_file():
-        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-        alive = True
-        for _ in range(20):
-            stat_p = Path(f"/proc/{child_pid}/stat")
-            if not stat_p.exists():
+    assert child_pid_file.is_file(), "Child PID file was not written before PGID SIGKILL"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    alive = True
+    for _ in range(20):
+        stat_p = Path(f"/proc/{child_pid}/stat")
+        if not stat_p.exists():
+            alive = False
+            break
+        try:
+            content = stat_p.read_text(encoding="utf-8", errors="ignore")
+            rparen = content.rfind(")")
+            state = content[rparen + 2 :].split()[0] if rparen != -1 else ""
+            if state == "Z":
                 alive = False
                 break
-            try:
-                content = stat_p.read_text(encoding="utf-8", errors="ignore")
-                rparen = content.rfind(")")
-                state = content[rparen + 2 :].split()[0] if rparen != -1 else ""
-                if state == "Z":
-                    alive = False
-                    break
-            except OSError:
-                alive = False
-                break
-            time.sleep(0.05)
-        assert not alive, f"Child PID {child_pid} survived PGID SIGKILL"
+        except OSError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert not alive, f"Child PID {child_pid} survived PGID SIGKILL"
 
 
 def test_worker_bwrap_unshare_net_live(tmp_path: Path):

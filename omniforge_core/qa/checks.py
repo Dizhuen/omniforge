@@ -39,6 +39,14 @@ def _is_finite_vec(vec) -> bool:
     return all(math.isfinite(float(c)) for c in vec)
 
 
+def _is_finite_matrix(mat) -> bool:
+    for row in mat:
+        for val in row:
+            if not math.isfinite(float(val)):
+                return False
+    return True
+
+
 def _expand_aabb_with_mesh(mesh, world_matrix, min_co: list[float], max_co: list[float]) -> bool:
     if len(mesh.vertices) == 0:
         return False
@@ -275,7 +283,12 @@ def check_mesh_or_collection(
         elif obj in inst_objs:
             if role == "render_primary" and bool(obj.hide_render):
                 errors.append(f"Primary instance object {obj.name!r} is hidden from render (hide_render=True)")
+            # Validate finiteness of EVERY EMPTY instance transform BEFORE child_mesh.name deduplication
+            if not _is_finite_matrix(obj.matrix_world):
+                errors.append(f"Instance object {obj.name!r} has non-finite world transform")
             for child_name, child_mesh, child_wmat, child_role, child_hide in _iter_referenced_meshes_with_matrix(obj):
+                if not _is_finite_matrix(child_wmat):
+                    errors.append(f"Mesh object '{obj.name}::{child_name}' has non-finite world transform")
                 v_cnt = len(child_mesh.vertices)
                 p_cnt = len(child_mesh.polygons)
                 total_verts += v_cnt

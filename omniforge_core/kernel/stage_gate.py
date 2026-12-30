@@ -4,20 +4,26 @@ Stages (strictly sequential, no skipping):
   1. PLAN_BUDGET        -> data_table only (scene budget, module manifest)
   2. BLOCKOUT           -> mesh/collection massing (overlap + grounding, no materials required)
   3. ASSEMBLY_DETAILING -> modular assembly (overlap + grounding + playbook anti-slop gates)
-  4. LOOKDEV_LIGHTING   -> materials + lighting check + render_inspect (incl. eye_level) + VLM critic
-  5. POLISH_EXPORT      -> export_bundle / compressed .blend + Approval Gate contact sheet
+  4. LOOKDEV_LIGHTING   -> materials + lighting check + full-scene render_inspect (incl. eye_level) + VLM critic
+  5. POLISH_EXPORT      -> assembled-scene .glb export + compressed .blend + SHA-256 manifest + Approval Gate contact sheet
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from ..compat.compat_53 import save_atomic_compressed_blend
-from ..qa.checks import QAResult, SpatialQAConfig, check_mesh_or_collection
+from ..compat.compat_53 import purge_orphans, save_atomic_compressed_blend
+from ..qa.checks import (
+    QAResult,
+    SpatialQAConfig,
+    _iter_referenced_meshes,
+    check_mesh_or_collection,
+)
 from ..qa.contact_sheet import build_contact_sheet
 from ..qa.render_inspect import RenderInspectResult, render_inspect
 from ..qa.vlm_critic import (
@@ -26,7 +32,9 @@ from ..qa.vlm_critic import (
     heuristic_visual_critic,
     write_approval_gate,
 )
+from ..sandbox.worker import write_sha256_manifest
 from .contracts import CartridgeContract, load_cartridge_contract
+from .merge import remove_step_collection
 from .playbooks import PlaybookSpec, STAGE_ORDER, StageGatePolicy, build_default_playbook
 from .runner import ForgeRunner, StepExecutionReport, StepSpec
 
@@ -52,6 +60,52 @@ class StageExecutionRecord:
     vlm_verdict: VLMCritiqueVerdict | None = None
     contact_sheet_path: Path | None = None
     approval_gate_path: Path | None = None
+    exported_glb_path: Path | None = None
+    sha256_manifest_path: Path | None = None
+
+
+def export_assembled_scene_glb(
+    glb_path: str | Path,
+    *,
+    bpy_mod=None,
+) -> Path:
+    """Export the full currently assembled scene to .glb, excluding collision_proxy and helper objects.
+
+    Handles Collection-Instanced EMPTY objects by hiding non-render roles across all
+    bpy.data.objects (including inside instanced asset collections) and exporting with use_visible=True.
+    """
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    target = Path(glb_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    hidden_prev: list[tuple[Any, bool, bool]] = []
+    for obj in list(bpy_mod.data.objects):
+        if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+            hidden_prev.append((obj, bool(obj.hide_viewport), bool(obj.hide_render)))
+            obj.hide_viewport = True
+            obj.hide_render = True
+
+    try:
+        if getattr(bpy_mod.context, "view_layer", None) is not None:
+            bpy_mod.context.view_layer.update()
+        bpy_mod.ops.export_scene.gltf(
+            filepath=str(target),
+            export_format="GLB",
+            use_selection=False,
+            use_visible=True,
+        )
+    finally:
+        for obj, prev_vp, prev_ren in hidden_prev:
+            obj.hide_viewport = prev_vp
+            obj.hide_render = prev_ren
+        if getattr(bpy_mod.context, "view_layer", None) is not None:
+            bpy_mod.context.view_layer.update()
+
+    if not target.is_file() or target.stat().st_size <= 0:
+        raise RuntimeError(f"Assembled scene GLB export failed or produced empty file: {target}")
+    return target
 
 
 def _has_scene_lighting(scene, scope_objects: list[Any]) -> tuple[bool, dict[str, Any]]:
@@ -114,7 +168,10 @@ def evaluate_stage_gates(
     inst_count = sum(
         1
         for o in scope_objs
-        if o.type == "EMPTY" and o.instance_type == "COLLECTION" and o.instance_collection is not None
+        if o.get("forge_role", "render_primary") not in ("collision_proxy", "helper")
+        and o.type == "EMPTY"
+        and o.instance_type == "COLLECTION"
+        and o.instance_collection is not None
     )
     has_geonodes = any(
         any(m.type == "NODES" for m in getattr(o, "modifiers", ()))
@@ -122,7 +179,7 @@ def evaluate_stage_gates(
     )
     has_ground_plane = any(bool(o.get("forge_ground", False)) for o in scope_objs)
 
-    # Compute unique meshes and total polys (prefer qa_result if already computed for same scope)
+    # Compute unique meshes and total polys consistently with checks.py recursive helper
     if qa_result is not None and "unique_mesh_count" in qa_result.metrics:
         unique_mesh_count = int(qa_result.metrics["unique_mesh_count"])
         total_polys = int(qa_result.metrics.get("total_polys", 0))
@@ -130,16 +187,9 @@ def evaluate_stage_gates(
         seen_meshes: set[str] = set()
         total_polys = 0
         for o in scope_objs:
-            if o.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
-                continue
-            if o.type == "MESH" and o.data is not None:
-                seen_meshes.add(o.data.name)
-                total_polys += len(o.data.polygons)
-            elif o.type == "EMPTY" and o.instance_type == "COLLECTION" and o.instance_collection is not None:
-                for ch in o.instance_collection.all_objects:
-                    if ch.type == "MESH" and ch.data is not None:
-                        seen_meshes.add(ch.data.name)
-                        total_polys += len(ch.data.polygons)
+            for _, mesh in _iter_referenced_meshes(o):
+                seen_meshes.add(mesh.name)
+                total_polys += len(mesh.polygons)
         unique_mesh_count = len(seen_meshes)
 
     # 1. Anti-slop: min_collection_instances (or GN alternative)
@@ -219,17 +269,21 @@ def evaluate_stage_gates(
 
 
 def _merge_spatial_qa(policy_sqa: SpatialQAConfig | None, step_sqa: SpatialQAConfig | None) -> SpatialQAConfig | None:
+    """Merge playbook and step SpatialQAConfig, never allowing a step to weaken playbook thresholds."""
     if policy_sqa is None:
         return step_sqa
     if step_sqa is None:
         return policy_sqa
+    step_gz = float(step_sqa.ground_z)
+    policy_gz = float(policy_sqa.ground_z)
+    effective_gz = step_gz if step_gz != 0.0 else policy_gz
     return SpatialQAConfig(
         check_overlap=bool(policy_sqa.check_overlap or step_sqa.check_overlap),
-        overlap_epsilon=step_sqa.overlap_epsilon,
+        overlap_epsilon=min(float(policy_sqa.overlap_epsilon), float(step_sqa.overlap_epsilon)),
         check_grounding=bool(policy_sqa.check_grounding or step_sqa.check_grounding),
-        ground_z=step_sqa.ground_z,
-        ground_tolerance=step_sqa.ground_tolerance,
-        max_penetration=step_sqa.max_penetration,
+        ground_z=effective_gz,
+        ground_tolerance=min(float(policy_sqa.ground_tolerance), float(step_sqa.ground_tolerance)),
+        max_penetration=min(float(policy_sqa.max_penetration), float(step_sqa.max_penetration)),
         check_materials=bool(policy_sqa.check_materials or step_sqa.check_materials),
     )
 
@@ -247,6 +301,7 @@ class StageGateMachine:
         self.playbook: PlaybookSpec = playbook or build_default_playbook()
         self.stage_statuses: dict[str, str] = {s: "PENDING" for s in STAGE_ORDER}
         self.stage_records: dict[str, StageExecutionRecord] = {}
+        self._stage_collections: dict[str, list[str]] = {s: [] for s in STAGE_ORDER}
         self.current_stage: str = STAGE_ORDER[0]
         self._collected_inspect_images: list[Path] = []
         self._persist_state()
@@ -317,6 +372,8 @@ class StageGateMachine:
         render_engine: str = "BLENDER_WORKBENCH",
         render_resolution: tuple[int, int] = (256, 256),
         save_final_blend_path: str | Path | None = None,
+        export_scene_glb_path: str | Path | None = None,
+        clear_previous_stage_collections: bool = False,
         emit_approval_gate: bool | None = None,
     ) -> StageExecutionRecord:
         """Execute one Stage-Gate stage with pre-worker tool-gating and post-step anti-slop checks."""
@@ -329,6 +386,15 @@ class StageGateMachine:
             contract = load_cartridge_contract(step.cartridge_dir)
             self.validate_step_allowed(stage, contract, step_id=step.step_id)
             contracts[step.step_id] = contract
+
+        # 2b. Invalidate all subsequent stages (> k) whenever stage k is (re-)executed
+        stage_idx = STAGE_ORDER.index(stage)
+        for later_stage in STAGE_ORDER[stage_idx + 1 :]:
+            if self.stage_statuses[later_stage] != "PENDING":
+                self.stage_statuses[later_stage] = "PENDING"
+                self.stage_records.pop(later_stage, None)
+        self.current_stage = stage
+        self._persist_state()
 
         # 3. Apply stage-mandated QA / inspect policies onto StepSpecs
         enforced_steps: list[StepSpec] = []
@@ -347,8 +413,6 @@ class StageGateMachine:
                 if stage == "BLOCKOUT" and new_sqa is not None:
                     # BLOCKOUT never requires final materials
                     new_sqa = replace(new_sqa, check_materials=False)
-                if stage == "LOOKDEV_LIGHTING" and new_inspect is None:
-                    new_inspect = inspect_mode or policy.default_inspect_mode or "orbit_4view"
 
             enforced_steps.append(
                 replace(
@@ -359,10 +423,26 @@ class StageGateMachine:
                 )
             )
 
-        # Create pre-stage snapshot so failed anti-slop gates leave the scene clean
+        # Create pre-stage snapshot so failed steps or anti-slop gates leave the scene clean
         pre_stage_snap = None
-        if bpy_mod is not None and stage in ("BLOCKOUT", "ASSEMBLY_DETAILING", "LOOKDEV_LIGHTING"):
+        if bpy_mod is not None and stage in ("BLOCKOUT", "ASSEMBLY_DETAILING", "LOOKDEV_LIGHTING", "POLISH_EXPORT"):
             pre_stage_snap = runner.snapshots.create_snapshot(label=f"pre_stage_{stage.lower()}", bpy_mod=bpy_mod)
+
+        # Clear temporary collections of replaced stages (e.g. BLOCKOUT) inside the pre_stage_snap transaction
+        stages_to_clear: list[str] = list(policy.replaces_stages)
+        if clear_previous_stage_collections:
+            for prev_st in STAGE_ORDER[:stage_idx]:
+                if prev_st not in stages_to_clear:
+                    stages_to_clear.append(prev_st)
+
+        if bpy_mod is not None and stages_to_clear:
+            removed_any = False
+            for st_to_clear in stages_to_clear:
+                for col_name in list(self._stage_collections.get(st_to_clear, [])):
+                    if remove_step_collection(col_name, bpy_mod=bpy_mod):
+                        removed_any = True
+            if removed_any:
+                purge_orphans(bpy_mod=bpy_mod)
 
         # 4. Run DAG steps (if any)
         step_reports: list[StepExecutionReport] = []
@@ -375,16 +455,16 @@ class StageGateMachine:
                 vlm_critic=effective_critic,
                 stage_name=stage.lower(),
                 emit_approval_gate=False,
-                save_final_blend_path=save_final_blend_path if stage == "POLISH_EXPORT" else None,
+                save_final_blend_path=None,
             )
             for rep in step_reports:
                 if rep.inspect_result is not None:
                     self._collected_inspect_images.extend(rep.inspect_result.image_paths)
-        elif stage == "POLISH_EXPORT" and save_final_blend_path is not None and bpy_mod is not None:
-            save_atomic_compressed_blend(save_final_blend_path, bpy_mod=bpy_mod)
 
         steps_ok = all(r.ok for r in step_reports)
         if not steps_ok:
+            if pre_stage_snap is not None and bpy_mod is not None:
+                runner.snapshots.rollback(pre_stage_snap.snapshot_id, bpy_mod=bpy_mod)
             errs = tuple(r.error for r in step_reports if not r.ok and r.error)
             self.stage_statuses[stage] = "FAILED"
             self._persist_state()
@@ -405,7 +485,7 @@ class StageGateMachine:
         scene_qa: QAResult | None = None
 
         if bpy_mod is not None and stage in ("BLOCKOUT", "ASSEMBLY_DETAILING", "LOOKDEV_LIGHTING"):
-            # Evaluate on full scene collection so cross-stage geometry (e.g. BLOCKOUT ground + ASSEMBLY buildings) is verified together
+            # Evaluate on full scene collection so cross-stage geometry is verified together
             scene_qa = check_mesh_or_collection(
                 scene.collection,
                 socket="collection",
@@ -413,20 +493,22 @@ class StageGateMachine:
                 spatial_qa=policy.spatial_qa,
             )
 
-            if stage == "LOOKDEV_LIGHTING" and stage_inspect is None:
+            # On LOOKDEV_LIGHTING, ALWAYS run final full-scene render_inspect after all stage steps
+            if stage == "LOOKDEV_LIGHTING":
                 mode_to_use = inspect_mode or policy.default_inspect_mode or "orbit_4view"
                 inspect_dir = self.forge_dir / "exports" / "lookdev_lighting" / "inspect"
+                lookdev_gz = float(policy.spatial_qa.ground_z) if policy.spatial_qa is not None else 0.0
                 stage_inspect = render_inspect(
                     inspect_dir,
                     mode=mode_to_use,
                     engine=render_engine,
                     resolution=render_resolution,
-                    target_collection=scene.collection,
+                    target_collection=None,
+                    ground_z=lookdev_gz,
+                    save_contact_sheet=(mode_to_use == "street_showcase"),
                     bpy_mod=bpy_mod,
                 )
                 self._collected_inspect_images.extend(stage_inspect.image_paths)
-
-            if stage == "LOOKDEV_LIGHTING" and stage_vlm is None and stage_inspect is not None:
                 assert effective_critic is not None
                 stage_vlm = effective_critic(
                     "lookdev_lighting",
@@ -467,12 +549,25 @@ class StageGateMachine:
             self.stage_records[stage] = rec
             return rec
 
-        # 6. Stage PASSED -> update FSM state and emit Approval Gate on POLISH_EXPORT
+        # 6. Stage PASSED -> record owned collections, update FSM state, and run POLISH_EXPORT deliverables
+        merged_cols = [r.merge_result.collection_name for r in step_reports if r.merge_result is not None]
+        if merged_cols:
+            self._stage_collections[stage] = merged_cols
+
         self.stage_statuses[stage] = "PASSED"
-        idx = STAGE_ORDER.index(stage)
-        if idx + 1 < len(STAGE_ORDER):
-            self.current_stage = STAGE_ORDER[idx + 1]
+        if stage_idx + 1 < len(STAGE_ORDER):
+            self.current_stage = STAGE_ORDER[stage_idx + 1]
         self._persist_state()
+
+        saved_blend_path: Path | None = None
+        exported_glb_path: Path | None = None
+        sha256_manifest_path: Path | None = None
+
+        if stage == "POLISH_EXPORT" and bpy_mod is not None:
+            if save_final_blend_path is not None:
+                saved_blend_path = save_atomic_compressed_blend(save_final_blend_path, bpy_mod=bpy_mod)
+            if export_scene_glb_path is not None:
+                exported_glb_path = export_assembled_scene_glb(export_scene_glb_path, bpy_mod=bpy_mod)
 
         contact_sheet_path: Path | None = None
         approval_gate_path: Path | None = None
@@ -502,6 +597,18 @@ class StageGateMachine:
                 contact_sheet_path=contact_sheet_path,
             )
 
+        if stage == "POLISH_EXPORT":
+            artifact_files: list[Path] = []
+            if saved_blend_path is not None and saved_blend_path.is_file():
+                artifact_files.append(saved_blend_path.resolve())
+            if exported_glb_path is not None and exported_glb_path.is_file():
+                artifact_files.append(exported_glb_path.resolve())
+            if contact_sheet_path is not None and contact_sheet_path.is_file():
+                artifact_files.append(contact_sheet_path.resolve())
+            if artifact_files:
+                manifest_root = Path(os.path.commonpath([str(p.parent) for p in artifact_files])).resolve()
+                sha256_manifest_path = write_sha256_manifest(manifest_root, artifact_files)
+
         rec = StageExecutionRecord(
             stage=stage,
             ok=True,
@@ -512,6 +619,8 @@ class StageGateMachine:
             vlm_verdict=stage_vlm,
             contact_sheet_path=contact_sheet_path,
             approval_gate_path=approval_gate_path,
+            exported_glb_path=exported_glb_path,
+            sha256_manifest_path=sha256_manifest_path,
         )
         self.stage_records[stage] = rec
         return rec

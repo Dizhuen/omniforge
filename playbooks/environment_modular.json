@@ -35,6 +35,7 @@
     "ASSEMBLY_DETAILING": {
       "allowed_sockets": ["mesh", "collection"],
       "printable_cad": false,
+      "replaces_stages": ["BLOCKOUT"],
       "spatial_qa": {
         "check_overlap": true,
         "check_grounding": true,
