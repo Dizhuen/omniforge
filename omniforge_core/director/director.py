@@ -140,6 +140,7 @@ def _render_cameras(
     resolution: tuple[int, int] = (384, 384),
     samples: int = 16,
     prefix: str = "cam",
+    preserve_scene_settings: bool = False,
 ) -> list[Path]:
     scene = bpy_mod.context.scene
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -149,13 +150,14 @@ def _render_cameras(
     prev_filepath = scene.render.filepath
     rendered: list[Path] = []
     try:
-        scene.render.engine = engine
-        scene.render.resolution_x = int(resolution[0])
-        scene.render.resolution_y = int(resolution[1])
-        scene.render.resolution_percentage = 100
-        if engine == "CYCLES" and hasattr(scene, "cycles"):
-            scene.cycles.device = "CPU"
-            scene.cycles.samples = int(samples)
+        if not preserve_scene_settings:
+            scene.render.engine = engine
+            scene.render.resolution_x = int(resolution[0])
+            scene.render.resolution_y = int(resolution[1])
+            scene.render.resolution_percentage = 100
+            if engine == "CYCLES" and hasattr(scene, "cycles"):
+                scene.cycles.device = "CPU"
+                scene.cycles.samples = int(samples)
         for cam_obj in cameras:
             scene.camera = cam_obj
             safe_name = "".join(c if c.isalnum() or c == "_" else "_" for c in cam_obj.name)
@@ -165,8 +167,9 @@ def _render_cameras(
             rendered.append(img_path)
     finally:
         scene.camera = prev_cam
-        scene.render.engine = prev_engine
-        scene.render.resolution_x, scene.render.resolution_y = prev_res
+        if not preserve_scene_settings:
+            scene.render.engine = prev_engine
+            scene.render.resolution_x, scene.render.resolution_y = prev_res
         scene.render.filepath = prev_filepath
     return rendered
 
@@ -586,6 +589,7 @@ class SceneDirector:
         *,
         run_clay_inspect: bool = True,
         auto_compose_children: bool = True,
+        check_child_overlap: bool = True,
         vlm_critic: VLMCriticFn | None = None,
         render_engine: str = "BLENDER_WORKBENCH",
         resolution: tuple[int, int] = (256, 256),
@@ -712,6 +716,41 @@ class SceneDirector:
             composed_child_instances = [o.name for o in composed_objs]
             if getattr(bpy_mod.context, "view_layer", None) is not None:
                 bpy_mod.context.view_layer.update()
+
+            if check_child_overlap and composed_child_instances:
+                child_sqa = SpatialQAConfig(
+                    check_overlap=True,
+                    check_internal_overlap=True,
+                    check_grounding=False,
+                    check_materials=False,
+                    overlap_epsilon=0.015,
+                )
+                child_qa = check_mesh_or_collection(
+                    bpy_mod.context.scene.collection,
+                    socket="collection",
+                    spatial_qa=child_sqa,
+                )
+                if not child_qa.passed:
+                    reason = (
+                        f"Child Sub-BOM spatial QA failed for {archetype_id}: "
+                        + "; ".join(child_qa.errors)
+                    )
+                    self.bom_registry[archetype_id] = {
+                        "archetype_id": archetype_id,
+                        "status": "FAILED",
+                        "reason": reason,
+                        "errors": list(child_qa.errors),
+                        "sub_workspace": str(sub_ws),
+                    }
+                    self._persist_bom_registry()
+                    return {
+                        "ok": False,
+                        "archetype_id": archetype_id,
+                        "status": "FAILED",
+                        "reason": reason,
+                        "errors": list(child_qa.errors),
+                        "composed_child_instances": composed_child_instances,
+                    }
 
         # Evaluated polygon count gate (includes collection instances via depsgraph)
         poly_count = _count_evaluated_polygons(bpy_mod)
@@ -1154,11 +1193,13 @@ class SceneDirector:
             obj for obj in scene.objects if obj.type == "CAMERA" and bool(obj.get("is_hero_camera", True))
         ] or [obj for obj in scene.objects if obj.type == "CAMERA"]
 
-        effective_resolution = (
-            tuple(int(c) for c in final_render_profile.resolution)
-            if final_render_profile is not None
-            else tuple(int(c) for c in resolution)
-        )
+        device_info = None
+        if final_render_profile is not None:
+            device_info = apply_final_render_profile(scene, final_render_profile, bpy_mod=bpy_mod)
+            effective_resolution = (int(scene.render.resolution_x), int(scene.render.resolution_y))
+        else:
+            effective_resolution = (int(resolution[0]), int(resolution[1]))
+
         render_dir = self.director_dir / "renders" / "final"
         hero_imgs = _render_cameras(
             bpy_mod,
@@ -1168,6 +1209,7 @@ class SceneDirector:
             resolution=(effective_resolution[0], effective_resolution[1]),
             samples=samples,
             prefix="final",
+            preserve_scene_settings=(final_render_profile is not None),
         )
 
         ab_sheet_path: Path | None = None
@@ -1203,10 +1245,6 @@ class SceneDirector:
                     "ab_sheet_path": str(ab_sheet_path) if ab_sheet_path else None,
                     "image_paths": [str(p) for p in hero_imgs],
                 }
-
-        device_info = None
-        if final_render_profile is not None:
-            device_info = apply_final_render_profile(scene, final_render_profile, bpy_mod=bpy_mod)
 
         exports_dir = self.director_dir / "exports"
         exports_dir.mkdir(parents=True, exist_ok=True)

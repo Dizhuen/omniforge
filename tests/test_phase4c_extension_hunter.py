@@ -607,3 +607,199 @@ def test_cli_and_mcp_extension_hunter_and_bom_order_subprocess(tmp_path: Path) -
         "child_counter",
         "parent_building",
     ]
+
+
+def test_ast_span_patcher_handles_colons_semicolons_cyrillic_and_multiline(tmp_path: Path) -> None:
+    """Fix 2: AST-span UTF-8 byte patcher preserves colons inside strings, semicolon-separated
+    statements with Cyrillic prefixes, paired else:, sole if-blocks, and multi-line assignments."""
+    use_nodes_stmt = "mat." + "use_nodes" + " = True"
+    use_nodes_multiline = "mat." + "use_nodes" + " = (\n        True\n    )"
+
+    addon_src = (
+        "def run_cases(d, mat):\n"
+        "    out = {}\n"
+        "    # Case 1: colon inside string literal + paired else\n"
+        f"    if d.get('a:b'): {use_nodes_stmt}\n"
+        "    else: out['branch'] = 'else_taken'\n"
+        "    # Case 2: semicolon-separated statement with Cyrillic string and comment\n"
+        f"    label = 'привет: мир'; a = 1; {use_nodes_stmt}  # кириллица коммент\n"
+        "    out['label'] = label\n"
+        "    out['a'] = a\n"
+        "    # Case 3a: sole statement in if-block\n"
+        "    if mat is not None:\n"
+        f"        {use_nodes_stmt}\n"
+        "    # Case 3b: multi-statement block of two use_nodes = True\n"
+        "    if True:\n"
+        f"        {use_nodes_stmt}\n"
+        f"        {use_nodes_stmt}\n"
+        "    # Case 3c: multi-line assignment span\n"
+        f"    {use_nodes_multiline}\n"
+        "    return out\n"
+    )
+    unpacked = tmp_path / "ast_span_addon"
+    unpacked.mkdir(parents=True, exist_ok=True)
+    py_file = unpacked / "__init__.py"
+    py_file.write_text(addon_src, encoding="utf-8")
+
+    patch_res = patch_quarantined_extension_for_53(unpacked)
+    assert patch_res["patches_applied"] == 6
+    assert patch_res["patched_files"] == ["__init__.py"]
+
+    patched_code = py_file.read_text(encoding="utf-8")
+    # Must parse cleanly as valid Python
+    ast.parse(patched_code)
+
+    # Verify structural preservation
+    assert "if d.get('a:b'): pass" in patched_code
+    assert "else: out['branch'] = 'else_taken'" in patched_code
+    assert "label = 'привет: мир'; a = 1; pass  # кириллица коммент" in patched_code
+
+    # Re-introspect patched package -> zero DEPRECATED_53_USE_NODES red flags
+    patched_zip = _make_zip(tmp_path / "patched_ast_span.zip", {"ast_span_addon/__init__.py": patched_code})
+    rep = introspect_extension_zip(patched_zip)
+    assert not any(rf.code == "DEPRECATED_53_USE_NODES" for rf in rep.red_flags)
+
+    # Execute patched function to prove runtime behavior of both branches and `a = 1`
+    ns: dict[str, Any] = {}
+    exec(compile(patched_code, str(py_file), "exec"), ns)
+    res_true = ns["run_cases"]({"a:b": True}, object())
+    assert res_true == {"label": "привет: мир", "a": 1}
+    res_false = ns["run_cases"]({}, object())
+    assert res_false == {"branch": "else_taken", "label": "привет: мир", "a": 1}
+
+
+def test_quarantine_smoke_runner_supports_curve_bevel_pure_spline_and_empty_collection_instance(
+    tmp_path: Path,
+) -> None:
+    """Fix 5: smoke worker must evaluate CURVE (with bevel AND pure spline without bevel)
+    and EMPTY Collection Instances via evaluated depsgraph without false FAIL."""
+    ws = tmp_path / "ws_curve_smoke"
+    ws.mkdir()
+
+    def _manifest(ext_id: str, name: str) -> str:
+        return (
+            'schema_version = "1.0.0"\n'
+            f'id = "{ext_id}"\n'
+            'version = "1.0.0"\n'
+            f'name = "{name}"\n'
+            'tagline = "Curve/Instance smoke test addon"\n'
+            'maintainer = "OmniForge QA"\n'
+            'type = "add-on"\n'
+            'blender_version_min = "4.2.0"\n'
+            'license = ["SPDX:GPL-3.0-or-later"]\n'
+        )
+
+    # Case 1: 3D CURVE with bevel_depth > 0 (no MESH conversion)
+    bevel_curve_py = (
+        "import bpy\n"
+        "class OMNIFORGE_OT_add_bevel_pipe(bpy.types.Operator):\n"
+        '    bl_idname = "curve.omniforge_add_bevel_pipe"\n'
+        '    bl_label = "Add Bevel Pipe"\n'
+        "    def execute(self, context):\n"
+        '        cdata = bpy.data.curves.new("PipeCurve", type="CURVE")\n'
+        '        cdata.dimensions = "3D"\n'
+        "        cdata.bevel_depth = 0.05\n"
+        "        cdata.bevel_resolution = 4\n"
+        '        spline = cdata.splines.new("POLY")\n'
+        "        spline.points.add(2)\n"
+        "        spline.points[0].co = (0.0, 0.0, 0.0, 1.0)\n"
+        "        spline.points[1].co = (0.5, 0.2, 0.8, 1.0)\n"
+        "        spline.points[2].co = (1.2, 0.0, 1.5, 1.0)\n"
+        '        obj = bpy.data.objects.new("PipeCurveObj", cdata)\n'
+        "        context.scene.collection.objects.link(obj)\n"
+        '        return {"FINISHED"}\n'
+        "def register():\n"
+        "    bpy.utils.register_class(OMNIFORGE_OT_add_bevel_pipe)\n"
+        "def unregister():\n"
+        "    bpy.utils.unregister_class(OMNIFORGE_OT_add_bevel_pipe)\n"
+    )
+    bevel_zip = _make_zip(
+        tmp_path / "bevel_pipe.zip",
+        {
+            "omniforge_bevel_pipe/blender_manifest.toml": _manifest("omniforge_bevel_pipe", "Bevel Pipe"),
+            "omniforge_bevel_pipe/__init__.py": bevel_curve_py,
+        },
+    )
+    bevel_res = smoke_test_extension_in_worker(bevel_zip, ws, timeout_sec=30.0)
+    assert bevel_res.ok, f"Bevel CURVE smoke failed: {bevel_res}"
+    assert bevel_res.created_objects >= 1
+    assert bevel_res.total_verts > 0
+    assert bevel_res.nan_verts == 0
+    assert bevel_res.deprecation_warnings == 0
+
+    # Case 2: Pure 3D CURVE spline WITHOUT bevel/extrude (to_mesh() yields 0 verts -> spline control points counted)
+    pure_spline_py = (
+        "import bpy\n"
+        "class OMNIFORGE_OT_add_pure_branch(bpy.types.Operator):\n"
+        '    bl_idname = "curve.omniforge_add_pure_branch"\n'
+        '    bl_label = "Add Pure Branch"\n'
+        "    def execute(self, context):\n"
+        '        cdata = bpy.data.curves.new("BranchSpline", type="CURVE")\n'
+        '        cdata.dimensions = "3D"\n'
+        "        cdata.bevel_depth = 0.0\n"
+        "        cdata.extrude = 0.0\n"
+        '        spline = cdata.splines.new("BEZIER")\n'
+        "        spline.bezier_points.add(2)\n"
+        "        spline.bezier_points[0].co = (0.0, 0.0, 0.0)\n"
+        "        spline.bezier_points[1].co = (0.3, 0.4, 0.7)\n"
+        "        spline.bezier_points[2].co = (0.9, 0.1, 1.4)\n"
+        '        obj = bpy.data.objects.new("BranchSplineObj", cdata)\n'
+        "        context.scene.collection.objects.link(obj)\n"
+        '        return {"FINISHED"}\n'
+        "def register():\n"
+        "    bpy.utils.register_class(OMNIFORGE_OT_add_pure_branch)\n"
+        "def unregister():\n"
+        "    bpy.utils.unregister_class(OMNIFORGE_OT_add_pure_branch)\n"
+    )
+    pure_zip = _make_zip(
+        tmp_path / "pure_branch.zip",
+        {
+            "omniforge_pure_branch/blender_manifest.toml": _manifest("omniforge_pure_branch", "Pure Branch"),
+            "omniforge_pure_branch/__init__.py": pure_spline_py,
+        },
+    )
+    pure_res = smoke_test_extension_in_worker(pure_zip, ws, timeout_sec=30.0)
+    assert pure_res.ok, f"Pure spline CURVE smoke failed: {pure_res}"
+    assert pure_res.created_objects >= 1
+    assert pure_res.total_verts >= 3
+    assert pure_res.nan_verts == 0
+    assert pure_res.deprecation_warnings == 0
+
+    # Case 3: EMPTY Collection Instance (unlinked source collection instanced via EMPTY)
+    inst_py = (
+        "import bpy, bmesh\n"
+        "class OMNIFORGE_OT_add_col_instance(bpy.types.Operator):\n"
+        '    bl_idname = "object.omniforge_add_col_instance"\n'
+        '    bl_label = "Add Collection Instance"\n'
+        "    def execute(self, context):\n"
+        '        lib_col = bpy.data.collections.new("UnlinkedAssetCol")\n'
+        '        mesh = bpy.data.meshes.new("InstCubeMesh")\n'
+        "        bm = bmesh.new()\n"
+        "        bmesh.ops.create_cube(bm, size=1.0)\n"
+        "        bm.to_mesh(mesh)\n"
+        "        bm.free()\n"
+        '        mobj = bpy.data.objects.new("InstCubeObj", mesh)\n'
+        "        lib_col.objects.link(mobj)\n"
+        '        empty = bpy.data.objects.new("AssetInstanceEmpty", None)\n'
+        '        empty.instance_type = "COLLECTION"\n'
+        "        empty.instance_collection = lib_col\n"
+        "        context.scene.collection.objects.link(empty)\n"
+        '        return {"FINISHED"}\n'
+        "def register():\n"
+        "    bpy.utils.register_class(OMNIFORGE_OT_add_col_instance)\n"
+        "def unregister():\n"
+        "    bpy.utils.unregister_class(OMNIFORGE_OT_add_col_instance)\n"
+    )
+    inst_zip = _make_zip(
+        tmp_path / "col_instance.zip",
+        {
+            "omniforge_col_instance/blender_manifest.toml": _manifest("omniforge_col_instance", "Col Instance"),
+            "omniforge_col_instance/__init__.py": inst_py,
+        },
+    )
+    inst_res = smoke_test_extension_in_worker(inst_zip, ws, timeout_sec=30.0)
+    assert inst_res.ok, f"EMPTY Collection Instance smoke failed: {inst_res}"
+    assert inst_res.created_objects >= 1
+    assert inst_res.total_verts >= 8
+    assert inst_res.nan_verts == 0
+    assert inst_res.deprecation_warnings == 0

@@ -799,3 +799,364 @@ def test_extract_alpha_cutout_noisy_magenta_chromakey_defaults(tmp_path: Path):
         f"magenta_border={magenta_ratio * 100:.2f}%, opaque_ratio={metrics['opaque_ratio']:.4f}"
     )
     assert magenta_ratio < 0.02, f"Residual magenta_border={magenta_ratio * 100:.2f}% >= 2.0%"
+
+
+def test_final_render_profile_applied_before_final_png_render(tmp_path: Path):
+    """Fix 1: apply_final_render_profile must run BEFORE _render_cameras so final PNGs
+    are rendered with FinalRenderProfile (CYCLES/samples/denoising/AgX/resolution), not Workbench defaults."""
+    style_png = write_png_rgba(
+        tmp_path / "style_profile.png",
+        np.full((64, 64, 4), [0.55, 0.50, 0.45, 1.0], dtype=np.float32),
+    )
+    bp = SceneBlueprint(
+        project_id="profile_render_order_4c",
+        description="Verify FinalRenderProfile is active during final PNG rendering",
+        bounds_xy=(10.0, 10.0),
+        style_bible=StyleBible(concept_images=(str(style_png),)),
+        cameras=(CameraSpec(name="HeroCam", location=(0.0, -5.0, 2.2), target=(0.0, 0.0, 0.5), is_hero=True),),
+        bom=(BOMAssetSpec(archetype_id="Pedestal", name="Pedestal", tier="hero", target_size_xyz=(1.0, 1.0, 1.0)),),
+        placements=(PlacementSpec(instance_id="ped_1", archetype_id="Pedestal", location=(0.0, 0.0, 0.0)),),
+    )
+
+    plan_cart = tmp_path / "carts" / "plan"
+    ped_cart = tmp_path / "carts" / "ped"
+    _write_plan_cartridge(plan_cart, "plan")
+    _write_box_cartridge(ped_cart, "ped", (1.0, 1.0, 1.0), mat_name="StoneMat")
+
+    ws = tmp_path / "ws_profile_order"
+    director = SceneDirector(ws)
+    critic, _ = _make_unique_file_critic(ws / "director" / "vlm_verdicts", director.vlm_history_ledger_path)
+    director.register_blueprint(bp)
+    assert director.build_greybox(vlm_critic=critic, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+    assert director.build_bom_asset(
+        "Pedestal",
+        {
+            "PLAN_BUDGET": [StepSpec(step_id="p", cartridge_dir=plan_cart)],
+            "BLOCKOUT": [StepSpec(step_id="b", cartridge_dir=ped_cart)],
+        },
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+    assert director.assemble_from_bom(bpy_mod=bpy)["ok"] is True
+
+    captured_render_states: list[dict] = []
+
+    @bpy.app.handlers.persistent
+    def _on_render_pre(scene, _depsgraph=None):
+        captured_render_states.append(
+            {
+                "engine": str(scene.render.engine),
+                "resolution": (int(scene.render.resolution_x), int(scene.render.resolution_y)),
+                "samples": int(scene.cycles.samples) if hasattr(scene, "cycles") else None,
+                "use_denoising": bool(scene.cycles.use_denoising) if hasattr(scene, "cycles") else None,
+                "view_transform": str(scene.view_settings.view_transform),
+                "look": str(scene.view_settings.look),
+            }
+        )
+
+    profile = FinalRenderProfile(
+        engine="CYCLES",
+        samples=8,
+        resolution=(320, 240),
+        use_denoising=True,
+        view_transform="AgX",
+        look="AgX - Medium High Contrast",
+        device_preference="CPU",
+    )
+
+    bpy.app.handlers.render_pre.append(_on_render_pre)
+    try:
+        # Deliberately omit render_engine="CYCLES" and samples=8 so defaults (BLENDER_WORKBENCH, 16) apply
+        fin_res = director.finalize_director_scene(
+            vlm_critic=critic,
+            final_render_profile=profile,
+            bpy_mod=bpy,
+        )
+    finally:
+        if _on_render_pre in bpy.app.handlers.render_pre:
+            bpy.app.handlers.render_pre.remove(_on_render_pre)
+
+    assert fin_res["ok"] is True, f"FINAL_LOOKDEV failed: {fin_res}"
+    assert len(captured_render_states) >= 1, "Expected render_pre to fire during final PNG render"
+    for state in captured_render_states:
+        assert state["engine"] == "CYCLES", f"Final PNG rendered with wrong engine: {state}"
+        assert state["samples"] == 8, f"Final PNG rendered with wrong samples: {state}"
+        assert state["use_denoising"] is True
+        assert state["view_transform"] == "AgX"
+        assert state["look"] == "AgX - Medium High Contrast"
+        assert state["resolution"] == (320, 240)
+
+    hero_img = read_png_rgba(fin_res["image_paths"][0])
+    assert hero_img.shape[:2] == (240, 320)
+
+    manifest = json.loads(Path(fin_res["manifest_path"]).read_text(encoding="utf-8"))
+    assert Path(fin_res["image_paths"][0]).name in manifest["files"]
+
+    # Confirm final.blend also persists FinalRenderProfile
+    bpy.ops.wm.open_mainfile(filepath=str(fin_res["final_blend"]))
+    sc = bpy.context.scene
+    assert sc.render.engine == "CYCLES"
+    assert int(sc.cycles.samples) == 8
+    assert bool(sc.cycles.use_denoising) is True
+    assert sc.view_settings.view_transform == "AgX"
+    assert (int(sc.render.resolution_x), int(sc.render.resolution_y)) == (320, 240)
+
+
+def test_build_bom_asset_detects_overlapping_child_subboms_before_assembly(tmp_path: Path):
+    """Fix 3: build_bom_asset must fail immediately when composed child Sub-BOM instances overlap,
+    without registering the parent as PASSED in bom_registry.json, and pass once separated."""
+    style_png = write_png_rgba(
+        tmp_path / "style_child_overlap.png",
+        np.full((64, 64, 4), [0.6, 0.5, 0.4, 1.0], dtype=np.float32),
+    )
+
+    def _make_bp(project_id: str, child_locs: tuple[tuple[float, float, float], tuple[float, float, float]]) -> SceneBlueprint:
+        mug = BOMAssetSpec(
+            archetype_id="CupProp",
+            name="Cup Prop",
+            tier="hero",
+            target_size_xyz=(0.5, 0.5, 0.5),
+            playbook_id="hero_prop",
+        )
+        counter = BOMAssetSpec(
+            archetype_id="ServiceCounter",
+            name="Service Counter",
+            tier="hero",
+            target_size_xyz=(2.4, 0.9, 1.5),
+            playbook_id="hero_prop",
+            children=(mug,),
+            child_placements=(
+                PlacementSpec(instance_id="cup_a", archetype_id="CupProp", location=child_locs[0]),
+                PlacementSpec(instance_id="cup_b", archetype_id="CupProp", location=child_locs[1]),
+            ),
+        )
+        return SceneBlueprint(
+            project_id=project_id,
+            description="Parent with two child Sub-BOM placements",
+            bounds_xy=(10.0, 10.0),
+            style_bible=StyleBible(concept_images=(str(style_png),)),
+            cameras=(CameraSpec(name="Cam", location=(0.0, -5.0, 2.5), target=(0.0, 0.0, 0.8)),),
+            bom=(counter,),
+            placements=(PlacementSpec(instance_id="cnt_1", archetype_id="ServiceCounter", location=(0.0, 0.0, 0.0)),),
+        )
+
+    plan_cup = tmp_path / "carts" / "plan_cup"
+    plan_cnt = tmp_path / "carts" / "plan_cnt"
+    cup_cart = tmp_path / "carts" / "cup"
+    cnt_cart = tmp_path / "carts" / "cnt"
+    _write_plan_cartridge(plan_cup, "plan_cup")
+    _write_plan_cartridge(plan_cnt, "plan_cnt")
+    _write_box_cartridge(cup_cart, "cup", (0.5, 0.5, 0.5), mat_name="CeramicMat")
+    _write_box_cartridge(cnt_cart, "cnt", (2.4, 0.9, 1.0), mat_name="WoodCounterMat", forge_support=True)
+
+    # Case 1: Overlapping child Sub-BOMs -> build_bom_asset MUST fail immediately
+    ws_bad = tmp_path / "ws_overlap_children"
+    d_bad = SceneDirector(ws_bad)
+    c_bad, _ = _make_unique_file_critic(ws_bad / "director" / "vlm_verdicts", d_bad.vlm_history_ledger_path)
+    d_bad.register_blueprint(_make_bp("overlap_children", ((0.0, 0.0, 1.0), (0.1, 0.0, 1.0))))
+    assert d_bad.build_greybox(vlm_critic=c_bad, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+    assert d_bad.build_bom_asset(
+        "CupProp",
+        {
+            "PLAN_BUDGET": [StepSpec(step_id="pc", cartridge_dir=plan_cup)],
+            "BLOCKOUT": [StepSpec(step_id="bc", cartridge_dir=cup_cart)],
+        },
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+
+    parent_fail = d_bad.build_bom_asset(
+        "ServiceCounter",
+        {
+            "PLAN_BUDGET": [StepSpec(step_id="pn", cartridge_dir=plan_cnt)],
+            "BLOCKOUT": [StepSpec(step_id="bn", cartridge_dir=cnt_cart)],
+        },
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )
+    assert parent_fail["ok"] is False
+    assert parent_fail["status"] == "FAILED"
+    assert any("clipping" in e for e in parent_fail.get("errors", []))
+    reg_bad = json.loads((ws_bad / "director" / "bom_registry.json").read_text(encoding="utf-8"))
+    assert reg_bad["ServiceCounter"]["status"] == "FAILED"
+
+    # Case 2: Separated child Sub-BOMs -> build_bom_asset PASSES cleanly
+    ws_ok = tmp_path / "ws_separated_children"
+    d_ok = SceneDirector(ws_ok)
+    c_ok, _ = _make_unique_file_critic(ws_ok / "director" / "vlm_verdicts", d_ok.vlm_history_ledger_path)
+    d_ok.register_blueprint(_make_bp("separated_children", ((-0.65, 0.0, 1.0), (0.65, 0.0, 1.0))))
+    assert d_ok.build_greybox(vlm_critic=c_ok, resolution=(96, 96), bpy_mod=bpy)["ok"] is True
+    assert d_ok.build_bom_asset(
+        "CupProp",
+        {
+            "PLAN_BUDGET": [StepSpec(step_id="pc", cartridge_dir=plan_cup)],
+            "BLOCKOUT": [StepSpec(step_id="bc", cartridge_dir=cup_cart)],
+        },
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )["ok"] is True
+
+    parent_ok = d_ok.build_bom_asset(
+        "ServiceCounter",
+        {
+            "PLAN_BUDGET": [StepSpec(step_id="pn", cartridge_dir=plan_cnt)],
+            "BLOCKOUT": [StepSpec(step_id="bn", cartridge_dir=cnt_cart)],
+        },
+        run_clay_inspect=False,
+        bpy_mod=bpy,
+    )
+    assert parent_ok["ok"] is True, f"Expected separated children to pass, got: {parent_ok}"
+    assert parent_ok["status"] == "PASSED"
+
+
+def test_anti_recycled_vlm_critic_rejects_reordered_issues(tmp_path: Path):
+    """Fix 4: _hash_verdict_issues must be order-independent while preserving multiplicity."""
+    verdict_dir = tmp_path / "verdicts_reorder"
+    ledger = tmp_path / ".vlm_verdict_history_reorder.jsonl"
+    critic = FileBackedVLMCritic(verdict_dir, require_image_sha256=True, history_ledger_path=ledger)
+
+    img_a = write_png_rgba(tmp_path / "ord_a.png", np.full((32, 32, 4), [0.3, 0.5, 0.7, 1.0], dtype=np.float32))
+    img_b = write_png_rgba(tmp_path / "ord_b.png", np.full((32, 32, 4), [0.7, 0.2, 0.4, 1.0], dtype=np.float32))
+    img_c = write_png_rgba(tmp_path / "ord_c.png", np.full((32, 32, 4), [0.1, 0.8, 0.5, 1.0], dtype=np.float32))
+    sha_a = compute_images_sha256([img_a])
+    sha_b = compute_images_sha256([img_b])
+    sha_c = compute_images_sha256([img_c])
+
+    issue_1 = {
+        "category": "lighting",
+        "severity": "warning",
+        "description": "West wall shadow is slightly too dark.",
+        "suggested_fix": "Increase bounce fill energy by 10%.",
+    }
+    issue_2 = {
+        "category": "materials",
+        "severity": "info",
+        "description": "Brass trim roughness looks slightly uniform.",
+        "suggested_fix": "Add subtle roughness variation noise.",
+    }
+
+    write_vlm_verdict_file(
+        verdict_dir,
+        step_id="step_a",
+        verdict_json={"passed": True, "severity": "warning", "summary": "First pass A.", "issues": [issue_1, issue_2]},
+        image_sha256=sha_a,
+    )
+    assert critic("step_a", [img_a], "Check A").passed is True
+
+    # Reverse order + different casing/whitespace + brand-new summary -> MUST be rejected as RECYCLED_VERDICT_DETECTED
+    write_vlm_verdict_file(
+        verdict_dir,
+        step_id="step_b",
+        verdict_json={
+            "passed": True,
+            "severity": "warning",
+            "summary": "Freshly rewritten summary for B.",
+            "issues": [
+                {
+                    "category": "MATERIALS",
+                    "severity": "info",
+                    "description": "  brass   trim roughness looks slightly uniform. ",
+                    "suggested_fix": "Add subtle roughness variation noise.",
+                },
+                {
+                    "category": "  Lighting ",
+                    "severity": "warning",
+                    "description": "west wall shadow is slightly too dark.",
+                    "suggested_fix": "increase   bounce fill energy by 10%.",
+                },
+            ],
+        },
+        image_sha256=sha_b,
+    )
+    verdict_b = critic("step_b", [img_b], "Check B")
+    assert verdict_b.passed is False
+    assert "RECYCLED_VERDICT_DETECTED" in verdict_b.summary
+    assert sha_a in verdict_b.summary
+
+    # Multiplicity preserved: [issue_1, issue_1, issue_2] has a distinct hash from [issue_1, issue_2]
+    write_vlm_verdict_file(
+        verdict_dir,
+        step_id="step_c",
+        verdict_json={
+            "passed": True,
+            "severity": "warning",
+            "summary": "Repeated lighting issue on two walls.",
+            "issues": [issue_1, issue_1, issue_2],
+        },
+        image_sha256=sha_c,
+    )
+    assert critic("step_c", [img_c], "Check C").passed is True
+
+
+def test_checks_overlap_catches_overlapping_forge_supports_while_exempting_props_on_support():
+    """Fix 6: regular props on a concave forge_support pass, while two overlapping
+    forge_support platforms fail with clipping (unless marked forge_structural_joint)."""
+    import bmesh
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    col = bpy.data.collections.new("SupportVsSupportCol")
+    bpy.context.scene.collection.children.link(col)
+
+    def _add_box(
+        name: str,
+        loc: tuple[float, float, float],
+        size_xyz: tuple[float, float, float],
+        *,
+        support: bool = False,
+        structural_joint: bool = False,
+    ):
+        mesh = bpy.data.meshes.new(f"{name}_Mesh")
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        for v in bm.verts:
+            v.co.x *= size_xyz[0]
+            v.co.y *= size_xyz[1]
+            v.co.z *= size_xyz[2]
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new(name, mesh)
+        obj.location = loc
+        obj["forge_role"] = "render_primary"
+        if support:
+            obj["forge_support"] = True
+        if structural_joint:
+            obj["forge_structural_joint"] = True
+        mat = bpy.data.materials.new(f"{name}_Mat")
+        obj.data.materials.append(mat)
+        col.objects.link(obj)
+        return obj
+
+    # Concave-style L-shelf AABB (forge_support=True) + 2 separated regular props inside its AABB -> PASS
+    _add_box("SupportPlatformA", (0.0, 0.0, 0.5), (2.0, 1.0, 1.0), support=True)
+    _add_box("PropLeft", (-0.6, 0.0, 0.8), (0.3, 0.3, 0.3), support=False)
+    _add_box("PropRight", (0.6, 0.0, 0.8), (0.3, 0.3, 0.3), support=False)
+    bpy.context.view_layer.update()
+
+    qa_props = check_mesh_or_collection(
+        col,
+        socket="collection",
+        spatial_qa=SpatialQAConfig(check_overlap=True, overlap_epsilon=0.015),
+    )
+    assert qa_props.passed is True, f"Props on forge_support should pass: {qa_props.errors}"
+
+    # Adding a second overlapping forge_support platform -> MUST FAIL with clipping
+    sup_b = _add_box("SupportPlatformB", (0.5, 0.0, 0.5), (2.0, 1.0, 1.0), support=True)
+    bpy.context.view_layer.update()
+
+    qa_fail = check_mesh_or_collection(
+        col,
+        socket="collection",
+        spatial_qa=SpatialQAConfig(check_overlap=True, overlap_epsilon=0.015),
+    )
+    assert qa_fail.passed is False
+    assert any("clipping" in err and "SupportPlatformA" in err and "SupportPlatformB" in err for err in qa_fail.errors)
+
+    # Marking the second support as forge_structural_joint=True exempts the intentional joint
+    sup_b["forge_structural_joint"] = True
+    bpy.context.view_layer.update()
+    qa_joint = check_mesh_or_collection(
+        col,
+        socket="collection",
+        spatial_qa=SpatialQAConfig(check_overlap=True, overlap_epsilon=0.015),
+    )
+    assert qa_joint.passed is True, f"Structural joint support should pass: {qa_joint.errors}"

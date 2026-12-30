@@ -509,31 +509,42 @@ def check_mesh_or_collection(
             and not bool(o.get("forge_support", False))
             and not bool(o.get("forge_ignore_overlap", False))
         ]
+        support_objs = [
+            o for o in objects
+            if o.name in world_aabbs
+            and not bool(o.get("forge_ground", False))
+            and bool(o.get("forge_support", False))
+            and not bool(o.get("forge_ignore_overlap", False))
+            and not bool(o.get("forge_structural_joint", False))
+        ]
 
         if spatial_qa.check_overlap:
             eps = float(spatial_qa.overlap_epsilon)
-            for i in range(len(non_ground)):
-                oa = non_ground[i]
-                amin, amax = world_aabbs[oa.name]
-                for j in range(i + 1, len(non_ground)):
-                    ob = non_ground[j]
-                    bmin, bmax = world_aabbs[ob.name]
-                    dx = min(amax[0], bmax[0]) - max(amin[0], bmin[0])
-                    dy = min(amax[1], bmax[1]) - max(amin[1], bmin[1])
-                    dz = min(amax[2], bmax[2]) - max(amin[2], bmin[2])
-                    if dx > eps and dy > eps and dz > eps:
-                        msg = (
-                            f"clipping: objects {oa.name!r} and {ob.name!r} overlap "
-                            f"(dx={dx:.3f}m, dy={dy:.3f}m, dz={dz:.3f}m)"
-                        )
-                        errors.append(msg)
-                        defects.append(
-                            {
-                                "code": "clipping",
-                                "objects": [oa.name, ob.name],
-                                "overlap_m": [round(dx, 4), round(dy, 4), round(dz, 4)],
-                            }
-                        )
+            # Check (regular, regular) and (forge_support, forge_support) pairs while
+            # keeping (regular, forge_support) exempt so objects on concave supports do not false-fail.
+            for group in (non_ground, support_objs):
+                for i in range(len(group)):
+                    oa = group[i]
+                    amin, amax = world_aabbs[oa.name]
+                    for j in range(i + 1, len(group)):
+                        ob = group[j]
+                        bmin, bmax = world_aabbs[ob.name]
+                        dx = min(amax[0], bmax[0]) - max(amin[0], bmin[0])
+                        dy = min(amax[1], bmax[1]) - max(amin[1], bmin[1])
+                        dz = min(amax[2], bmax[2]) - max(amin[2], bmin[2])
+                        if dx > eps and dy > eps and dz > eps:
+                            msg = (
+                                f"clipping: objects {oa.name!r} and {ob.name!r} overlap "
+                                f"(dx={dx:.3f}m, dy={dy:.3f}m, dz={dz:.3f}m)"
+                            )
+                            errors.append(msg)
+                            defects.append(
+                                {
+                                    "code": "clipping",
+                                    "objects": [oa.name, ob.name],
+                                    "overlap_m": [round(dx, 4), round(dy, 4), round(dz, 4)],
+                                }
+                            )
 
         if spatial_qa.check_internal_overlap:
             eps = float(spatial_qa.overlap_epsilon)

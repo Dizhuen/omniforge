@@ -587,26 +587,21 @@ def introspect_extension_zip(
             temp_ctx.cleanup()
 
 
-def _collect_sole_body_nodes(tree: ast.AST) -> set[int]:
-    """Return id(node) for statements that are the sole statement in a compound block body."""
-    sole_ids: set[int] = set()
-    for node in ast.walk(tree):
-        for attr in ("body", "orelse", "finalbody"):
-            seq = getattr(node, attr, None)
-            if isinstance(seq, list) and len(seq) == 1:
-                sole_ids.add(id(seq[0]))
-        if isinstance(node, ast.Try):
-            for handler in node.handlers:
-                if len(handler.body) == 1:
-                    sole_ids.add(id(handler.body[0]))
-    return sole_ids
+def _line_byte_starts(source_bytes: bytes) -> list[int]:
+    """Return 0-indexed UTF-8 byte start offsets for each 1-indexed line in source_bytes."""
+    starts: list[int] = [0]
+    for raw_line in source_bytes.splitlines(keepends=True):
+        starts.append(starts[-1] + len(raw_line))
+    return starts
 
 
 def patch_quarantined_extension_for_53(unpacked_dir: str | Path) -> dict[str, Any]:
     """Safely patch deprecated `<expr>.use_nodes = True` assignments in an unpacked quarantined extension.
 
-    Preserves valid Python syntax (substituting `pass` when the assignment is the sole statement of a block)
-    and verifies every modified file with `ast.parse`.
+    Replaces the exact UTF-8 byte span `(lineno, col_offset) .. (end_lineno, end_col_offset)` of each
+    matched `Assign`/`AnnAssign` AST node with `pass`, preserving surrounding single-line suites
+    (`if d.get('a:b'): ...`), semicolon-separated statements (`a = 1; ...`), UTF-8/Cyrillic prefixes,
+    indentation, paired `else:` blocks, and multi-line statement spans, then verifies with `ast.parse`.
     """
     root = Path(unpacked_dir).resolve()
     if not root.is_dir():
@@ -624,70 +619,48 @@ def patch_quarantined_extension_for_53(unpacked_dir: str | Path) -> dict[str, An
         except SyntaxError:
             continue
 
-        sole_ids = _collect_sole_body_nodes(tree)
-        targets: list[tuple[int, int, bool]] = []
+        source_bytes = source.encode("utf-8")
+        line_starts = _line_byte_starts(source_bytes)
+        num_lines = len(line_starts) - 1
+
+        spans: list[tuple[int, int]] = []
         for node in ast.walk(tree):
             if _is_use_nodes_true_assign(node):
-                lineno = int(getattr(node, "lineno", 0))
-                end_lineno = int(getattr(node, "end_lineno", lineno))
-                if lineno > 0:
-                    targets.append((lineno, end_lineno, id(node) in sole_ids))
+                lineno = getattr(node, "lineno", None)
+                end_lineno = getattr(node, "end_lineno", None)
+                col_offset = getattr(node, "col_offset", None)
+                end_col_offset = getattr(node, "end_col_offset", None)
+                if (
+                    isinstance(lineno, int)
+                    and isinstance(end_lineno, int)
+                    and isinstance(col_offset, int)
+                    and isinstance(end_col_offset, int)
+                    and 1 <= lineno <= num_lines
+                    and lineno <= end_lineno <= num_lines
+                ):
+                    start_byte = line_starts[lineno - 1] + col_offset
+                    end_byte = line_starts[end_lineno - 1] + end_col_offset
+                    if 0 <= start_byte < end_byte <= len(source_bytes):
+                        spans.append((start_byte, end_byte))
 
-        if not targets:
+        if not spans:
             continue
 
-        lines = source.splitlines(keepends=True)
-        # Apply bottom-up so line indices remain stable
-        targets.sort(key=lambda t: t[0], reverse=True)
+        # Apply from right to left (highest byte offset first) so earlier offsets remain exact
+        spans.sort(key=lambda s: (s[0], s[1]), reverse=True)
+        buf = bytearray(source_bytes)
+        prev_start = len(buf) + 1
         file_patches = 0
-        for lineno, end_lineno, is_sole in targets:
-            start_idx = lineno - 1
-            end_idx = end_lineno - 1
-            if start_idx < 0 or end_idx >= len(lines):
+        for start_byte, end_byte in spans:
+            if end_byte > prev_start:
                 continue
-            orig_line = lines[start_idx]
-            indent = orig_line[: len(orig_line) - len(orig_line.lstrip(" \t"))]
-            newline = "\r\n" if orig_line.endswith("\r\n") else ("\n" if orig_line.endswith("\n") else "")
-
-            # Handle single-line compound suites like `if cond: mat.use_nodes = True`
-            stripped = orig_line.strip()
-            if ":" in stripped and start_idx == end_idx and not stripped.startswith("#"):
-                colon_idx = orig_line.find(":")
-                lhs = orig_line[: colon_idx + 1]
-                rhs = orig_line[colon_idx + 1 :].strip()
-                if ".use_nodes" in rhs and "=" in rhs and "True" in rhs:
-                    lines[start_idx] = f"{lhs} pass  # omniforge-53-patch: removed deprecated use_nodes = True{newline}"
-                    file_patches += 1
-                    continue
-
-            replacement = (
-                f"{indent}pass  # omniforge-53-patch: removed deprecated use_nodes = True{newline}"
-                if is_sole
-                else f"{indent}# omniforge-53-patch: removed deprecated use_nodes = True{newline}"
-            )
-            lines[start_idx : end_idx + 1] = [replacement]
+            buf[start_byte:end_byte] = b"pass"
+            prev_start = start_byte
             file_patches += 1
 
         if file_patches > 0:
-            new_source = "".join(lines)
-            # Fail-closed syntax check; if a multi-statement block became empty due to multiple use_nodes lines,
-            # fallback to replacing all matched lines with `pass`.
-            try:
-                ast.parse(new_source, filename=str(py_path))
-            except SyntaxError:
-                lines_fb = source.splitlines(keepends=True)
-                for lineno, end_lineno, _is_sole in targets:
-                    start_idx = lineno - 1
-                    end_idx = end_lineno - 1
-                    orig_line = lines_fb[start_idx]
-                    indent = orig_line[: len(orig_line) - len(orig_line.lstrip(" \t"))]
-                    newline = "\r\n" if orig_line.endswith("\r\n") else ("\n" if orig_line.endswith("\n") else "")
-                    lines_fb[start_idx : end_idx + 1] = [
-                        f"{indent}pass  # omniforge-53-patch: removed deprecated use_nodes = True{newline}"
-                    ]
-                new_source = "".join(lines_fb)
-                ast.parse(new_source, filename=str(py_path))
-
+            new_source = buf.decode("utf-8")
+            ast.parse(new_source, filename=str(py_path))
             py_path.write_text(new_source, encoding="utf-8")
             patched_files.append(py_path.relative_to(root).as_posix())
             patches_applied += file_patches

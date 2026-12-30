@@ -473,15 +473,18 @@ def _canonicalize_verdict_text(text: str) -> str:
 
 
 def _hash_verdict_issues(issues: Sequence[CritiqueIssue]) -> str:
-    norm = [
-        {
-            "category": _canonicalize_verdict_text(i.category),
-            "severity": _canonicalize_verdict_text(i.severity),
-            "description": _canonicalize_verdict_text(i.description),
-            "suggested_fix": _canonicalize_verdict_text(i.suggested_fix),
-        }
-        for i in issues
-    ]
+    norm = sorted(
+        (
+            {
+                "category": _canonicalize_verdict_text(i.category),
+                "severity": _canonicalize_verdict_text(i.severity),
+                "description": _canonicalize_verdict_text(i.description),
+                "suggested_fix": _canonicalize_verdict_text(i.suggested_fix),
+            }
+            for i in issues
+        ),
+        key=lambda d: (d["category"], d["severity"], d["description"], d["suggested_fix"]),
+    )
     return hashlib.sha256(json.dumps(norm, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 

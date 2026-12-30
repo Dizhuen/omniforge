@@ -426,6 +426,7 @@ def _run_worker(config_path: Path) -> int:
 
     created_objects = 0
     total_verts = 0
+    curve_points = 0
     nan_verts = 0
     dep_warnings = 0
     warn_list: list[str] = []
@@ -468,24 +469,106 @@ def _run_worker(config_path: Path) -> int:
                 depsgraph = bpy.context.evaluated_depsgraph_get()
                 depsgraph.update()
 
-                new_objs = [obj for obj in bpy.data.objects if obj.name not in before_obj_names]
-                created_objects = len(new_objs)
-                for obj in new_objs:
-                    if obj.type == "MESH":
-                        eval_obj = obj.evaluated_get(depsgraph)
+                _GEOM_TYPES = ("MESH", "CURVE", "SURFACE", "META", "FONT")
+
+                def _count_curve_spline_points(curve_obj) -> tuple[int, int]:
+                    pts = 0
+                    bad = 0
+                    cdata = getattr(curve_obj, "data", None)
+                    splines = getattr(cdata, "splines", None)
+                    if splines is None:
+                        return 0, 0
+                    for spline in splines:
+                        if getattr(spline, "type", "") == "BEZIER":
+                            for bp in spline.bezier_points:
+                                pts += 1
+                                co = bp.co
+                                if not (
+                                    math.isfinite(co.x)
+                                    and math.isfinite(co.y)
+                                    and math.isfinite(co.z)
+                                ):
+                                    bad += 1
+                        else:
+                            for pt in spline.points:
+                                pts += 1
+                                co = pt.co
+                                if not (
+                                    math.isfinite(co[0])
+                                    and math.isfinite(co[1])
+                                    and math.isfinite(co[2])
+                                ):
+                                    bad += 1
+                    return pts, bad
+
+                def _count_eval_geometry(eval_obj, orig_obj=None) -> tuple[int, int, int]:
+                    v_count = 0
+                    bad_count = 0
+                    c_pts = 0
+                    obj_type = getattr(eval_obj, "type", "")
+                    if obj_type not in _GEOM_TYPES:
+                        return 0, 0, 0
+                    mesh = None
+                    try:
                         mesh = eval_obj.to_mesh()
-                        try:
+                    except (RuntimeError, TypeError):
+                        mesh = None
+                    try:
+                        if mesh is not None and len(mesh.vertices) > 0:
                             for v in mesh.vertices:
-                                total_verts += 1
+                                v_count += 1
                                 co = v.co
                                 if not (
                                     math.isfinite(co.x)
                                     and math.isfinite(co.y)
                                     and math.isfinite(co.z)
                                 ):
-                                    nan_verts += 1
-                        finally:
+                                    bad_count += 1
+                    finally:
+                        if mesh is not None:
                             eval_obj.to_mesh_clear()
+
+                    if v_count == 0 and obj_type == "CURVE":
+                        c_pts, c_bad = _count_curve_spline_points(eval_obj)
+                        if c_pts == 0 and orig_obj is not None:
+                            c_pts, c_bad = _count_curve_spline_points(orig_obj)
+                        v_count += c_pts
+                        bad_count += c_bad
+                    return v_count, bad_count, c_pts
+
+                curve_points = 0
+                new_objs = [obj for obj in bpy.data.objects if obj.name not in before_obj_names]
+                new_obj_names = {obj.name for obj in new_objs}
+                created_objects = len(new_objs)
+                counted_direct_names: set[str] = set()
+                for obj in new_objs:
+                    if obj.type in _GEOM_TYPES:
+                        eval_obj = obj.evaluated_get(depsgraph)
+                        vc, bc, cp = _count_eval_geometry(eval_obj, orig_obj=obj)
+                        if vc > 0:
+                            counted_direct_names.add(obj.name)
+                        total_verts += vc
+                        nan_verts += bc
+                        curve_points += cp
+
+                # Also inspect depsgraph.object_instances for EMPTY Collection Instances
+                for inst in depsgraph.object_instances:
+                    if not getattr(inst, "is_instance", False):
+                        continue
+                    parent = getattr(inst, "parent", None)
+                    parent_orig = getattr(parent, "original", parent) if parent is not None else None
+                    if parent_orig is None or parent_orig.name not in new_obj_names:
+                        continue
+                    inst_obj = getattr(inst, "object", None)
+                    if inst_obj is None or getattr(inst_obj, "type", "") not in _GEOM_TYPES:
+                        continue
+                    inst_orig = getattr(inst_obj, "original", inst_obj)
+                    if inst_orig is not None and inst_orig.name in counted_direct_names:
+                        continue
+                    vc, bc, cp = _count_eval_geometry(inst_obj, orig_obj=inst_orig)
+                    total_verts += vc
+                    nan_verts += bc
+                    curve_points += cp
             finally:
                 if registered and mod is not None and hasattr(mod, "unregister") and callable(mod.unregister):
                     mod.unregister()
@@ -507,6 +590,7 @@ def _run_worker(config_path: Path) -> int:
         {
             "created_objects": created_objects,
             "total_verts": total_verts,
+            "curve_points": curve_points,
             "nan_verts": nan_verts,
             "deprecation_warnings": dep_warnings,
             "warnings": warn_list,
