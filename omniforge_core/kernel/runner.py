@@ -5,7 +5,9 @@ strict GPU-offload enforcement, and Approval Gate emission.
 
 from __future__ import annotations
 
+import json
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -33,6 +35,7 @@ from ..sandbox.job_manifest import (
     JobEntry,
     classify_job,
     read_job_manifest,
+    set_job_manifest_output_blend,
     update_job_manifest_entry,
     write_job_manifest,
 )
@@ -485,6 +488,28 @@ class ForgeRunner:
         )
 
 
+def _update_session_active_blend(forge_dir: Path, active_blend: Path) -> Path:
+    """Atomically update .forge/session.json['active_blend'] via temp-file replace."""
+    session_path = forge_dir / "session.json"
+    if session_path.is_file():
+        session = json.loads(session_path.read_text(encoding="utf-8"))
+        if not isinstance(session, dict):
+            session = {}
+    else:
+        session = {
+            "schema_version": "1.0",
+            "workspace": str(forge_dir.parent),
+            "forge_dir": str(forge_dir),
+            "created_at": time.time(),
+        }
+    session["active_blend"] = str(active_blend.resolve())
+    session["updated_at"] = time.time()
+    tmp = forge_dir / ".session.json.tmp"
+    tmp.write_text(json.dumps(session, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(session_path)
+    return session_path
+
+
 def execute_deferred_gpu_jobs(
     workspace_dir: str | Path,
     *,
@@ -492,13 +517,15 @@ def execute_deferred_gpu_jobs(
     bpy_mod=None,
     python_executable: str | None = None,
     target_host: str = "gpu_host",
+    out_blend_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute all jobs marked ``deferred_to_gpu_host`` in ``.forge/job_manifest.json``.
 
     Detects the best available Cycles compute device via ``detect_cycles_compute_device``
     (OPTIX/CUDA/HIP/METAL/ONEAPI with safe CPU fallback), runs each deferred step via
-    ``ForgeRunner(vm_strict_mode=False)``, merges its output into the Blender scene, and
-    updates ``.forge/job_manifest.json`` atomically.
+    ``ForgeRunner(vm_strict_mode=False)``, merges its output into the Blender scene,
+    atomically persists the merged ``.blend`` to disk, updates ``.forge/session.json['active_blend']``,
+    and records ``output_blend`` in ``.forge/job_manifest.json``.
     """
     ws = Path(workspace_dir).resolve()
     forge_dir = (ws / ".forge") if (ws / ".forge" / "job_manifest.json").is_file() else ws
@@ -508,6 +535,7 @@ def execute_deferred_gpu_jobs(
             "ok": True,
             "executed_count": 0,
             "device_info": {"device": "CPU", "compute_device_type": "NONE", "devices": []},
+            "output_blend": None,
             "results": [],
             "message": f"No job_manifest.json found in {forge_dir}",
         }
@@ -536,6 +564,7 @@ def execute_deferred_gpu_jobs(
             "ok": True,
             "executed_count": 0,
             "device_info": device_info,
+            "output_blend": manifest.get("output_blend"),
             "results": [],
             "message": "No deferred GPU jobs pending.",
         }
@@ -547,6 +576,7 @@ def execute_deferred_gpu_jobs(
     )
 
     results: list[dict[str, Any]] = []
+    completed_step_ids: list[str] = []
     all_ok = True
     opened_blend: str | None = None
 
@@ -607,12 +637,33 @@ def execute_deferred_gpu_jobs(
                 "error": rep.error or None,
             }
         )
-        if not rep.ok:
+        if rep.ok:
+            completed_step_ids.append(step_id)
+        else:
             all_ok = False
+
+    saved_blend: Path | None = None
+    if completed_step_ids:
+        target_blend = (
+            Path(out_blend_path).resolve()
+            if out_blend_path is not None
+            else (forge_dir / "deferred_gpu_output.blend").resolve()
+        )
+        saved_blend = save_atomic_compressed_blend(target_blend, bpy_mod=bpy_mod)
+        _update_session_active_blend(forge_dir, saved_blend)
+        for sid in completed_step_ids:
+            update_job_manifest_entry(
+                forge_dir,
+                sid,
+                {"output_blend": str(saved_blend)},
+                output_blend=str(saved_blend),
+            )
+        set_job_manifest_output_blend(forge_dir, saved_blend)
 
     return {
         "ok": all_ok,
         "executed_count": len(results),
         "device_info": device_info,
+        "output_blend": str(saved_blend) if saved_blend is not None else None,
         "results": results,
     }

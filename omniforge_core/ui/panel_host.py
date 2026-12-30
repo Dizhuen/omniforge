@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..kernel.playbooks import STAGE_ORDER
+from ..kernel.playbooks import DEFAULT_PLAYBOOKS_DIR, STAGE_ORDER, select_playbook
 
 try:
     import bpy  # type: ignore
@@ -33,15 +33,17 @@ class _CacheEntry:
     size: int
     last_stat_monotonic: float
     data: dict[str, Any] | None
+    missing: bool = False
 
 
 class JSONFileCache:
-    """Caches parsed JSON files by (path, mtime_ns, size) with stat throttle for Blender draw()."""
+    """Caches parsed JSON files (and negative FileNotFoundError hits) with stat throttle for Blender draw()."""
 
     def __init__(self, stat_interval_sec: float = STAT_RECHECK_INTERVAL_SEC):
         self.stat_interval_sec = float(stat_interval_sec)
         self._entries: dict[Path, _CacheEntry] = {}
         self.read_count: int = 0
+        self.stat_count: int = 0
 
     def get(self, path: Path) -> dict[str, Any] | None:
         resolved = path.resolve()
@@ -50,16 +52,28 @@ class JSONFileCache:
         if entry is not None and (now - entry.last_stat_monotonic) < self.stat_interval_sec:
             return entry.data
 
+        self.stat_count += 1
         try:
             st = resolved.stat()
         except FileNotFoundError:
-            self._entries.pop(resolved, None)
+            self._entries[resolved] = _CacheEntry(
+                mtime_ns=-1,
+                size=-1,
+                last_stat_monotonic=now,
+                data=None,
+                missing=True,
+            )
             return None
         except OSError as exc:
             _LOGGER.warning("Cannot stat %s: %s", resolved, exc)
             return entry.data if entry is not None else None
 
-        if entry is not None and entry.mtime_ns == st.st_mtime_ns and entry.size == st.st_size:
+        if (
+            entry is not None
+            and not entry.missing
+            and entry.mtime_ns == st.st_mtime_ns
+            and entry.size == st.st_size
+        ):
             entry.last_stat_monotonic = now
             return entry.data
 
@@ -75,6 +89,7 @@ class JSONFileCache:
             size=st.st_size,
             last_stat_monotonic=now,
             data=parsed,
+            missing=False,
         )
         return parsed
 
@@ -92,6 +107,42 @@ def _default_forge_dir() -> Path:
     if bpy is not None and bpy.data.filepath:
         return Path(bpy.data.filepath).resolve().parent / ".forge"
     return Path.cwd() / ".forge"
+
+
+def apply_playbook_to_session(
+    forge_dir: Path,
+    playbook_id: str,
+) -> dict[str, Any]:
+    """Atomically initialize or update .forge/session.json with the selected playbook and clear UI cache."""
+    fdir = Path(forge_dir).resolve()
+    fdir.mkdir(parents=True, exist_ok=True)
+    pb = select_playbook("", explicit_id=str(playbook_id), playbooks_dir=DEFAULT_PLAYBOOKS_DIR)
+
+    session_path = fdir / "session.json"
+    if session_path.is_file():
+        payload = json.loads(session_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            payload = {}
+    else:
+        payload = {
+            "schema_version": "1.0",
+            "workspace": str(fdir.parent),
+            "forge_dir": str(fdir),
+            "task": "",
+            "created_at": time.time(),
+            "active_blend": None,
+        }
+
+    payload["playbook_id"] = pb.id
+    payload["playbook_name"] = pb.name
+    payload["playbook_description"] = pb.description
+    payload["updated_at"] = time.time()
+
+    tmp = fdir / ".session.json.tmp"
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(session_path)
+    _UI_JSON_CACHE.invalidate()
+    return payload
 
 
 def update_approval_gate_decision(
@@ -140,6 +191,7 @@ def draw_omniforge_panel(layout, context, *, forge_dir: Path | None = None) -> N
     scene = getattr(context, "scene", None)
     if scene is not None and hasattr(scene, "omniforge_playbook_id"):
         col.prop(scene, "omniforge_playbook_id", text="Playbook")
+        col.operator("omniforge.apply_playbook", icon="CHECKMARK")
 
     col.operator("omniforge.create_snapshot", icon="FILE_TICK")
     col.operator("omniforge.rollback_snapshot", icon="LOOP_BACK")
@@ -187,6 +239,26 @@ def draw_omniforge_panel(layout, context, *, forge_dir: Path | None = None) -> N
 
 
 if bpy is not None:
+
+    class OMNIFORGE_OT_apply_playbook(bpy.types.Operator):
+        bl_idname = "omniforge.apply_playbook"
+        bl_label = "Apply Playbook"
+        bl_description = "Initialize or update .forge/session.json with the selected playbook"
+
+        def execute(self, context):
+            scene = getattr(context, "scene", None)
+            pb_id = getattr(scene, "omniforge_playbook_id", None) if scene is not None else None
+            if not pb_id:
+                self.report({"WARNING"}, "No playbook selected on active Scene")
+                return {"CANCELLED"}
+            try:
+                payload = apply_playbook_to_session(_default_forge_dir(), str(pb_id))
+            except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
+                self.report({"WARNING"}, str(exc))
+                return {"CANCELLED"}
+            self.report({"INFO"}, f"Applied playbook: {payload['playbook_id']}")
+            return {"FINISHED"}
+
 
     class OMNIFORGE_OT_create_snapshot(bpy.types.Operator):
         bl_idname = "omniforge.create_snapshot"
@@ -295,6 +367,7 @@ if bpy is not None:
 
 
     _CLASSES = (
+        OMNIFORGE_OT_apply_playbook,
         OMNIFORGE_OT_create_snapshot,
         OMNIFORGE_OT_rollback_snapshot,
         OMNIFORGE_OT_purge_orphans,

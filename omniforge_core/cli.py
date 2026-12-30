@@ -430,6 +430,7 @@ def cmd_execute_deferred(
     *,
     host: str = "gpu_host",
     device_preference: str = "AUTO",
+    out_blend: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute deferred GPU jobs from .forge/job_manifest.json."""
     return execute_deferred_gpu_jobs(
@@ -437,6 +438,7 @@ def cmd_execute_deferred(
         device_preference=device_preference,
         target_host=host,
         python_executable=sys.executable,
+        out_blend_path=out_blend,
     )
 
 
@@ -490,6 +492,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_def.add_argument("--workspace", required=True)
     p_def.add_argument("--host", default="gpu_host")
     p_def.add_argument("--device", default="AUTO", choices=["AUTO", "CPU", "GPU"])
+    p_def.add_argument("--out-blend", default=None)
 
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
@@ -532,7 +535,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "approve":
             res = cmd_approve(args.workspace, args.decision, note=args.note)
         elif args.command == "execute-deferred":
-            res = cmd_execute_deferred(args.workspace, host=args.host, device_preference=args.device)
+            res = cmd_execute_deferred(
+                args.workspace,
+                host=args.host,
+                device_preference=args.device,
+                out_blend=args.out_blend,
+            )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
         else:

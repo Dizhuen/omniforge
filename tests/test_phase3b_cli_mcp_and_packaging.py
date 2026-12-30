@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import inspect
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -18,12 +20,15 @@ from omniforge_core.kernel.runner import ForgeRunner, StepSpec, execute_deferred
 from omniforge_core.packaging import validate_blender_manifest
 from omniforge_core.qa.vlm_critic import compute_images_sha256
 from omniforge_core.sandbox.job_manifest import read_job_manifest
+from omniforge_core.sandbox import platform_limits
 from omniforge_core.sandbox.platform_limits import (
     IO_COUNTERS,
     JOBOBJECT_BASIC_LIMIT_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
     WindowsJobObject,
+    _configure_kernel32_api,
+    _configure_psapi_api,
     get_platform_limits_backend,
     read_proc_rss_mib,
 )
@@ -478,28 +483,46 @@ def build(ctx, params):
     assert Path(job0["cartridge_path"]).is_dir()
     assert job0["input_blend"] and Path(job0["input_blend"]).is_file()
 
-    # Now execute deferred GPU jobs (uses AUTO -> detects GPU or safely falls back to CPU on VM)
-    exec_res = execute_deferred_gpu_jobs(
-        ws,
-        device_preference="AUTO",
-        bpy_mod=bpy,
-        python_executable=sys.executable,
-    )
-    assert exec_res["ok"] is True
-    assert exec_res["executed_count"] == 1
-    assert exec_res["device_info"]["device"] in ("CPU", "GPU")
-    assert "forge::step::gpu_crate_step" in bpy.data.collections
+    # Execute deferred GPU jobs via real CLI subprocess and verify .blend persistence on disk
+    rc, cli_exec = _run_cli("execute-deferred", "--workspace", str(ws), "--device", "AUTO")
+    assert rc == 0
+    assert cli_exec["ok"] is True
+    assert cli_exec["executed_count"] == 1
+    assert cli_exec["device_info"]["device"] in ("CPU", "GPU")
+    assert cli_exec["output_blend"] and Path(cli_exec["output_blend"]).is_file()
+
+    # session.json['active_blend'] and job_manifest.json['output_blend'] must point to persisted .blend
+    session_data = json.loads((forge_dir / "session.json").read_text(encoding="utf-8"))
+    active_blend = Path(session_data["active_blend"])
+    assert active_blend.is_file()
+    assert str(active_blend) == cli_exec["output_blend"]
 
     updated_manifest = read_job_manifest(forge_dir)
     assert updated_manifest is not None
+    assert updated_manifest["output_blend"] == str(active_blend)
     assert updated_manifest["jobs"][0]["status"] == "completed"
-    assert updated_manifest["jobs"][0]["executed_device"] == exec_res["device_info"]["device"]
+    assert updated_manifest["jobs"][0]["output_blend"] == str(active_blend)
+    assert updated_manifest["jobs"][0]["executed_device"] == cli_exec["device_info"]["device"]
 
-    # CLI execute-deferred should now report 0 pending jobs
-    rc, cli_def = _run_cli("execute-deferred", "--workspace", str(ws))
+    # Open session.json['active_blend'] in a completely clean bpy session and verify merged geometry
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    assert "forge::step::gpu_crate_step" not in bpy.data.collections
+    bpy.ops.wm.open_mainfile(filepath=str(active_blend))
+    assert "forge::step::gpu_crate_step" in bpy.data.collections
+    col = bpy.data.collections["forge::step::gpu_crate_step"]
+    mesh_objs = [o for o in col.objects if o.type == "MESH"]
+    assert len(mesh_objs) == 1
+    assert mesh_objs[0].name == "GPUCrate"
+    assert len(mesh_objs[0].data.polygons) == 6
+
+    # Re-running execute-deferred (and Python API directly) should now report 0 pending jobs
+    rc, cli_def2 = _run_cli("execute-deferred", "--workspace", str(ws))
     assert rc == 0
-    assert cli_def["ok"] is True
-    assert cli_def["executed_count"] == 0
+    assert cli_def2["ok"] is True
+    assert cli_def2["executed_count"] == 0
+    py_def = execute_deferred_gpu_jobs(ws, device_preference="AUTO", bpy_mod=bpy, python_executable=sys.executable)
+    assert py_def["ok"] is True
+    assert py_def["executed_count"] == 0
 
 
 def test_platform_limits_linux_and_windows_job_object_structures():
@@ -522,6 +545,57 @@ def test_platform_limits_linux_and_windows_job_object_structures():
     if sys.platform.startswith("linux"):
         rss = read_proc_rss_mib(os.getpid())
         assert rss > 0.0
+
+    # Cross-platform check: verify _configure_kernel32_api sets 64-bit-safe HANDLE restype and non-None argtypes
+    class _StubFunc:
+        def __init__(self) -> None:
+            self.argtypes = None
+            self.restype = None
+
+    class _StubDll:
+        def __init__(self) -> None:
+            self._funcs: dict[str, _StubFunc] = {}
+
+        def __getattr__(self, name: str) -> _StubFunc:
+            fn = self._funcs.get(name)
+            if fn is None:
+                fn = _StubFunc()
+                self._funcs[name] = fn
+            return fn
+
+    stub_k32 = _StubDll()
+    _configure_kernel32_api(stub_k32)
+    expected_k32_funcs = (
+        "CreateJobObjectW",
+        "SetInformationJobObject",
+        "AssignProcessToJobObject",
+        "QueryInformationJobObject",
+        "OpenProcess",
+        "TerminateJobObject",
+        "CloseHandle",
+    )
+    for fname in expected_k32_funcs:
+        fn = stub_k32._funcs[fname]
+        assert fn.argtypes is not None and len(fn.argtypes) >= 1, f"{fname}.argtypes missing"
+        assert fn.restype is not None, f"{fname}.restype missing"
+
+    # Handle-returning Win32 APIs MUST return pointer-sized HANDLE (c_void_p, 8 bytes on 64-bit, never c_int)
+    for handle_fn in ("CreateJobObjectW", "OpenProcess"):
+        rtype = stub_k32._funcs[handle_fn].restype
+        assert rtype is ctypes.c_void_p
+        assert ctypes.sizeof(rtype) == ctypes.sizeof(ctypes.c_void_p)
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            assert ctypes.sizeof(rtype) == 8 and ctypes.sizeof(rtype) != ctypes.sizeof(ctypes.c_int)
+
+    stub_psapi = _StubDll()
+    _configure_psapi_api(stub_psapi)
+    assert stub_psapi._funcs["GetProcessMemoryInfo"].argtypes is not None
+    assert stub_psapi._funcs["GetProcessMemoryInfo"].restype is ctypes.c_int
+
+    # Verify source uses WinDLL("kernel32", use_last_error=True) rather than ctypes.windll.kernel32
+    pl_source = inspect.getsource(platform_limits)
+    assert 'WinDLL("kernel32", use_last_error=True)' in pl_source
+    assert "ctypes.windll.kernel32" not in pl_source
 
 
 class _RecordingLayout:
@@ -583,6 +657,15 @@ def test_panel_host_register_playbook_enum_inspect_and_cached_draw(tmp_path: Pat
         bpy.context.scene.omniforge_playbook_id = "hero_prop"
         assert bpy.context.scene.omniforge_playbook_id == "hero_prop"
 
+        # Execute OMNIFORGE_OT_apply_playbook live in bpy 5.3.1 -> writes .forge/session.json & clears cache
+        apply_res = bpy.ops.omniforge.apply_playbook()
+        assert apply_res == {"FINISHED"}
+        sess_path = fdir / "session.json"
+        assert sess_path.is_file()
+        sess_payload = json.loads(sess_path.read_text(encoding="utf-8"))
+        assert sess_payload["playbook_id"] == "hero_prop"
+        assert sess_payload["playbook_name"]
+
         # Execute OMNIFORGE_OT_inspect_scene live in bpy 5.3.1
         res = bpy.ops.omniforge.inspect_scene()
         assert res == {"FINISHED"}
@@ -608,6 +691,7 @@ def test_panel_host_register_playbook_enum_inspect_and_cached_draw(tmp_path: Pat
         ops = [val for kind, val in events1 if kind == "operator"]
         props = [val for kind, val in events1 if kind == "prop"]
         assert any("omniforge_playbook_id" in p for p in props)
+        assert "omniforge.apply_playbook" in ops
         assert "omniforge.inspect_scene" in ops
         for st_name in STAGE_ORDER:
             assert any(st_name in lbl for lbl in labels), f"Missing stage {st_name} in panel labels"
@@ -654,3 +738,42 @@ def test_packaging_build_extension_zip_and_manifest_validation(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="blender_version_max"):
         validate_blender_manifest(bad_manifest)
+
+
+def test_json_file_cache_negative_caching_and_recovery(tmp_path: Path):
+    cache = panel_host.JSONFileCache(stat_interval_sec=0.15)
+    missing_file = tmp_path / "does_not_exist_yet.json"
+
+    # First lookup hits stat() once and caches negative FileNotFoundError
+    assert cache.get(missing_file) is None
+    assert cache.stat_count == 1
+    assert cache.read_count == 0
+
+    # Subsequent lookups inside stat_interval_sec must NOT call stat() again
+    for _ in range(5):
+        assert cache.get(missing_file) is None
+    assert cache.stat_count == 1
+
+    # Once the file appears, invalidate() immediately picks it up
+    missing_file.write_text(json.dumps({"status": "ready", "v": 1}), encoding="utf-8")
+    assert cache.get(missing_file) is None  # still throttled inside interval
+    assert cache.stat_count == 1
+
+    cache.invalidate(missing_file)
+    data = cache.get(missing_file)
+    assert data == {"status": "ready", "v": 1}
+    assert cache.stat_count == 2
+    assert cache.read_count == 1
+
+    # Also verify automatic recovery after stat_interval_sec elapses on a second missing file
+    later_file = tmp_path / "appears_after_interval.json"
+    assert cache.get(later_file) is None
+    stats_before = cache.stat_count
+    assert cache.get(later_file) is None
+    assert cache.stat_count == stats_before
+
+    later_file.write_text(json.dumps({"status": "appeared"}), encoding="utf-8")
+    time.sleep(0.18)
+    data2 = cache.get(later_file)
+    assert data2 == {"status": "appeared"}
+    assert cache.stat_count == stats_before + 1

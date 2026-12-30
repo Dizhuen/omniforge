@@ -1,7 +1,8 @@
 """Cross-platform process resource limits: Linux PGID /proc + bwrap and Windows Job Object.
 
 - On Linux: PGID-wide /proc VmRSS monitoring, SIGKILL process-group teardown, and optional bwrap.
-- On Windows (sys.platform == 'win32'): real Win32 Job Object via ctypes.windll.kernel32
+- On Windows (sys.platform == 'win32'): real Win32 Job Object via
+  ctypes.WinDLL("kernel32", use_last_error=True) with explicit 64-bit-safe argtypes/restype
   (CreateJobObjectW, SetInformationJobObject with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and
   JOB_OBJECT_LIMIT_JOB_MEMORY, AssignProcessToJobObject, and QueryInformationJobObject
   reading PeakJobMemoryUsed / WorkingSetSize).
@@ -25,6 +26,13 @@ JobObjectExtendedLimitInformation = 9
 PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+# Pointer-sized Win32 aliases (8 bytes on 64-bit, 4 bytes on 32-bit; never c_int for HANDLE)
+HANDLE = ctypes.c_void_p
+LPVOID = ctypes.c_void_p
+DWORD = ctypes.c_uint32
+BOOL = ctypes.c_int
+SIZE_T = ctypes.c_size_t
 
 
 class IO_COUNTERS(ctypes.Structure):
@@ -76,6 +84,67 @@ class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
         ("PagefileUsage", ctypes.c_size_t),
         ("PeakPagefileUsage", ctypes.c_size_t),
     ]
+
+
+_KERNEL32_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
+    "CreateJobObjectW": ([LPVOID, ctypes.c_wchar_p], HANDLE),
+    "SetInformationJobObject": ([HANDLE, ctypes.c_int, LPVOID, DWORD], BOOL),
+    "AssignProcessToJobObject": ([HANDLE, HANDLE], BOOL),
+    "QueryInformationJobObject": (
+        [HANDLE, ctypes.c_int, LPVOID, DWORD, ctypes.POINTER(DWORD)],
+        BOOL,
+    ),
+    "OpenProcess": ([DWORD, BOOL, DWORD], HANDLE),
+    "TerminateJobObject": ([HANDLE, ctypes.c_uint32], BOOL),
+    "CloseHandle": ([HANDLE], BOOL),
+}
+
+_PSAPI_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
+    "GetProcessMemoryInfo": ([HANDLE, LPVOID, DWORD], BOOL),
+}
+
+_CACHED_KERNEL32: Any | None = None
+_CACHED_PSAPI: Any | None = None
+
+
+def _configure_kernel32_api(kernel32: Any) -> Any:
+    """Attach explicit 64-bit-safe argtypes and restype to every used kernel32 function."""
+    for func_name, (argtypes, restype) in _KERNEL32_SIGNATURES.items():
+        fn = getattr(kernel32, func_name)
+        fn.argtypes = list(argtypes)
+        fn.restype = restype
+    return kernel32
+
+
+def _configure_psapi_api(psapi: Any) -> Any:
+    """Attach explicit 64-bit-safe argtypes and restype to every used psapi function."""
+    for func_name, (argtypes, restype) in _PSAPI_SIGNATURES.items():
+        fn = getattr(psapi, func_name)
+        fn.argtypes = list(argtypes)
+        fn.restype = restype
+    return psapi
+
+
+def _get_kernel32() -> Any:
+    """Lazily load and configure kernel32 with use_last_error=True on Windows."""
+    global _CACHED_KERNEL32
+    if _CACHED_KERNEL32 is None:
+        if sys.platform != "win32":
+            raise RuntimeError("kernel32 is only available on Windows (sys.platform == 'win32')")
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        _CACHED_KERNEL32 = _configure_kernel32_api(dll)
+    return _CACHED_KERNEL32
+
+
+def _get_psapi() -> Any:
+    """Lazily load and configure psapi with use_last_error=True on Windows."""
+    global _CACHED_PSAPI
+    if _CACHED_PSAPI is None:
+        if sys.platform != "win32":
+            raise RuntimeError("psapi is only available on Windows (sys.platform == 'win32')")
+        dll = ctypes.WinDLL("psapi", use_last_error=True)  # type: ignore[attr-defined]
+        _CACHED_PSAPI = _configure_psapi_api(dll)
+    return _CACHED_PSAPI
 
 
 def get_platform_limits_backend(platform_name: str | None = None) -> str:
@@ -178,14 +247,14 @@ def wrap_with_bwrap(cmd: list[str], forge_path: Path) -> list[str]:
 
 
 class WindowsJobObject:
-    """Win32 Job Object controller using ctypes.windll.kernel32 (Windows only)."""
+    """Win32 Job Object controller using ctypes.WinDLL('kernel32', use_last_error=True)."""
 
     def __init__(self, max_memory_bytes: int | None = None):
         if sys.platform != "win32":
             raise RuntimeError("WindowsJobObject is only supported on Windows (sys.platform == 'win32')")
 
-        self._kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        self._psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+        self._kernel32 = _get_kernel32()
+        self._psapi = _get_psapi()
         self._handle = self._kernel32.CreateJobObjectW(None, None)
         if not self._handle:
             raise OSError(f"CreateJobObjectW failed (winerror={ctypes.get_last_error()})")
@@ -211,7 +280,7 @@ class WindowsJobObject:
     def assign_process(self, pid: int) -> None:
         proc_handle = self._kernel32.OpenProcess(
             PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-            False,
+            0,
             int(pid),
         )
         if not proc_handle:
@@ -241,7 +310,7 @@ class WindowsJobObject:
         if self._assigned_pid is not None:
             proc_handle = self._kernel32.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION,
-                False,
+                0,
                 self._assigned_pid,
             )
             if proc_handle:
