@@ -13,7 +13,7 @@ UNIVERSAL_SOCKETS = frozenset({"mesh", "collection", "data_table", "export_bundl
 VALID_COMPUTE_CLASSES = frozenset({"interactive_fast", "batch_cpu", "gpu_heavy"})
 VALID_EXECUTION_MODES = frozenset({"parallel_dag", "sequential_stateful"})
 VALID_FORGE_ROLES = frozenset({"render_primary", "collision_proxy", "helper"})
-VALID_QA_PROFILES = frozenset({"default", "existing_asset_mutation", "rig_animation", "simulation_bake"})
+VALID_QA_PROFILES = frozenset({"default", "existing_asset_mutation", "rig_animation", "rig_static", "simulation_bake"})
 
 DEFAULT_COMPUTE_CLASS = "interactive_fast"
 DEFAULT_EXECUTION_MODE = "parallel_dag"

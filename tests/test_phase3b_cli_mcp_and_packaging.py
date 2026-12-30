@@ -710,13 +710,29 @@ def test_packaging_build_extension_zip_and_manifest_validation(tmp_path: Path):
     assert out_zip.is_file()
     assert res["size_bytes"] > 0
 
+    import tomllib
+    import omniforge_core
+
+    assert omniforge_core.__version__ == "1.0.0"
+    assert omniforge_core.bl_info["version"] == (1, 0, 0)
+    manifest_disk = tomllib.loads((REPO_ROOT / "omniforge_core" / "blender_manifest.toml").read_text(encoding="utf-8"))
+    pyproject_disk = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert manifest_disk["version"] == "1.0.0"
+    assert pyproject_disk["project"]["version"] == "1.0.0"
+    assert res["manifest"]["version"] == "1.0.0"
+
     with zipfile.ZipFile(out_zip, "r") as zf:
-        names = set(zf.namelist())
-        assert "blender_manifest.toml" in names
+        names_list = zf.namelist()
+        names = set(names_list)
+        manifest_entries = [n for n in names_list if Path(n).name == "blender_manifest.toml"]
+        assert manifest_entries == ["blender_manifest.toml"], f"Duplicate/misplaced manifest: {manifest_entries}"
+        assert "omniforge_core/blender_manifest.toml" not in names
         assert "__init__.py" in names
         assert any(n.startswith("omniforge_core/") for n in names)
         assert any(n.startswith("playbooks/") for n in names)
         assert any(n.startswith("library/") for n in names)
+        zip_manifest = tomllib.loads(zf.read("blender_manifest.toml").decode("utf-8"))
+        assert zip_manifest["version"] == "1.0.0"
         for n in names:
             parts = Path(n).parts
             assert "__pycache__" not in parts
@@ -777,3 +793,53 @@ def test_json_file_cache_negative_caching_and_recovery(tmp_path: Path):
     data2 = cache.get(later_file)
     assert data2 == {"status": "appeared"}
     assert cache.stat_count == stats_before + 1
+
+
+def test_process_resource_guard_windows_attach_race(monkeypatch):
+    """Cross-platform test for ProcessResourceGuard.__init__ race when child exits before Win32 attach."""
+    created_jobs: list[object] = []
+
+    class _FakeWinJob:
+        def __init__(self, max_memory_bytes: int | None = None):
+            self.max_memory_bytes = max_memory_bytes
+            self.closed = False
+            created_jobs.append(self)
+
+        def assign_process(self, pid: int) -> None:
+            raise OSError(f"OpenProcess({pid}) failed (winerror=87)")
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self, pid: int, returncode: int | None):
+            self.pid = pid
+            self._rc = returncode
+
+        def poll(self) -> int | None:
+            return self._rc
+
+    monkeypatch.setattr(platform_limits, "get_platform_limits_backend", lambda: "windows_job_object")
+    monkeypatch.setattr(platform_limits, "WindowsJobObject", _FakeWinJob)
+
+    # 1. Fast-exited child (poll() is not None): guard must not crash, must close JobObject, and set attach_failed
+    exited_proc = _FakeProc(pid=42424, returncode=0)
+    guard = platform_limits.ProcessResourceGuard(exited_proc, max_rss_mib=512.0)  # type: ignore[arg-type]
+    assert guard.attach_failed is True
+    assert "winerror=87" in guard.attach_error
+    assert guard.read_rss_mib() == 0.0
+    assert created_jobs[-1].closed is True
+    guard.close()
+
+    # 2. Still-alive child (poll() is None): real OSError must NOT be swallowed, and JobObject handle must be closed
+    live_proc = _FakeProc(pid=42425, returncode=None)
+    with pytest.raises(OSError, match="winerror=87"):
+        platform_limits.ProcessResourceGuard(live_proc, max_rss_mib=512.0)  # type: ignore[arg-type]
+    assert created_jobs[-1].closed is True
+
+
+def test_execute_deferred_gpu_jobs_disables_auto_run_scripts():
+    """Verify execute_deferred_gpu_jobs disables auto-run scripts and passes use_scripts=False before open_mainfile."""
+    src = inspect.getsource(execute_deferred_gpu_jobs)
+    assert "disable_auto_run_scripts(bpy_mod)" in src
+    assert "use_scripts=False" in src

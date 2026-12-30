@@ -11,12 +11,15 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
+
+_LOGGER = logging.getLogger(__name__)
 from typing import Any
 
 # Win32 Job Object & Process constants
@@ -340,10 +343,26 @@ class ProcessResourceGuard:
         self.proc = proc
         self.backend = get_platform_limits_backend()
         self._win_job: WindowsJobObject | None = None
+        self.attach_failed: bool = False
+        self.attach_error: str = ""
         if self.backend == "windows_job_object":
             max_bytes = int(max_rss_mib * 1024 * 1024) if max_rss_mib > 0 else None
-            self._win_job = WindowsJobObject(max_memory_bytes=max_bytes)
-            self._win_job.assign_process(proc.pid)
+            job = WindowsJobObject(max_memory_bytes=max_bytes)
+            try:
+                job.assign_process(proc.pid)
+                self._win_job = job
+            except OSError as exc:
+                job.close()
+                if proc.poll() is not None:
+                    self.attach_failed = True
+                    self.attach_error = str(exc)
+                    _LOGGER.debug(
+                        "ProcessResourceGuard skipped WindowsJobObject attach for already-exited pid=%s: %s",
+                        proc.pid,
+                        exc,
+                    )
+                else:
+                    raise
 
     def read_rss_mib(self) -> float:
         if self._win_job is not None:

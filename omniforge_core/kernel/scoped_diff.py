@@ -3,13 +3,36 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from .materials import material_structural_signature
+
+_MODIFIER_SCALAR_ATTRS = (
+    "levels",
+    "render_levels",
+    "width",
+    "segments",
+    "thickness",
+    "offset",
+    "count",
+    "factor",
+    "angle_limit",
+    "strength",
+    "iterations",
+    "use_clamp_overlap",
+    "operation",
+    "object",
+)
+
 
 def _norm_float(value: float, ndigits: int = 5) -> float:
-    rounded = round(float(value), ndigits)
+    fval = float(value)
+    if not math.isfinite(fval):
+        return fval
+    rounded = round(fval, ndigits)
     return 0.0 if rounded == 0.0 else rounded
 
 
@@ -19,6 +42,28 @@ def _mesh_vertices_sha256(mesh) -> str:
     for v in mesh.vertices:
         h.update(pack(_norm_float(v.co.x), _norm_float(v.co.y), _norm_float(v.co.z)))
     return h.hexdigest()
+
+
+def _modifier_digest(mod) -> tuple[Any, ...]:
+    """Build a deterministic digest tuple for a single Blender object modifier."""
+    params: list[tuple[str, Any]] = []
+    for attr in _MODIFIER_SCALAR_ATTRS:
+        if not hasattr(mod, attr):
+            continue
+        val = getattr(mod, attr)
+        if val is None or isinstance(val, (bool, int, str)):
+            params.append((attr, val))
+        elif isinstance(val, float):
+            params.append((attr, _norm_float(val)))
+        elif attr == "object":
+            params.append((attr, str(getattr(val, "name", val))))
+    return (
+        str(getattr(mod, "name", "")),
+        str(getattr(mod, "type", "")),
+        bool(getattr(mod, "show_viewport", True)),
+        bool(getattr(mod, "show_render", True)),
+        tuple(params),
+    )
 
 
 def compute_object_digest(obj) -> dict[str, Any]:
@@ -35,12 +80,19 @@ def compute_object_digest(obj) -> dict[str, Any]:
         slot.material.name if slot.material is not None else None
         for slot in obj.material_slots
     ]
+    mat_signatures = [
+        material_structural_signature(slot.material) if slot.material is not None else None
+        for slot in obj.material_slots
+    ]
+    modifiers = [_modifier_digest(m) for m in getattr(obj, "modifiers", ())]
     return {
         "name": str(obj.name),
         "type": str(obj.type),
         "matrix_world": mat_flat,
         "mesh": mesh_info,
         "material_slots": mat_slots,
+        "material_signatures": mat_signatures,
+        "modifiers": modifiers,
         "hide_render": bool(obj.hide_render),
     }
 

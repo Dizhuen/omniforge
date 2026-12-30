@@ -343,6 +343,38 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         for obj in owned_col.all_objects:
             if "forge_role" not in obj:
                 obj["forge_role"] = "render_primary"
+        sim_payload: dict[str, Any] | None = None
+        if hasattr(ret, "verts_start") and hasattr(ret, "verts_end"):
+            sim_payload = {
+                "verts_start": [list(v) for v in ret.verts_start],
+                "verts_end": [list(v) for v in ret.verts_end],
+                "max_displacement_m": float(getattr(ret, "max_displacement_m", 0.0)),
+                "mean_displacement_m": float(getattr(ret, "mean_displacement_m", 0.0)),
+                "has_nan": bool(getattr(ret, "has_nan", False)),
+            }
+        elif isinstance(ret, dict):
+            if "verts_start" in ret and "verts_end" in ret:
+                sim_payload = {
+                    "verts_start": [list(v) for v in ret["verts_start"]],
+                    "verts_end": [list(v) for v in ret["verts_end"]],
+                }
+                if "min_displacement" in ret:
+                    sim_payload["min_displacement"] = float(ret["min_displacement"])
+            elif isinstance(ret.get("sim_metrics"), dict):
+                sim_payload = dict(ret["sim_metrics"])
+            elif "max_displacement_m" in ret or "max_displacement" in ret:
+                sim_payload = {
+                    k: ret[k]
+                    for k in ("max_displacement_m", "max_displacement", "mean_displacement_m", "has_nan", "min_displacement")
+                    if k in ret
+                }
+        if sim_payload is not None:
+            sim_metrics_path = export_dir / "sim_metrics.json"
+            sim_metrics_path.write_text(json.dumps(sim_payload, indent=2), encoding="utf-8")
+            result["extra"]["sim_metrics_path"] = str(sim_metrics_path)
+        elif (export_dir / "sim_metrics.json").is_file():
+            result["extra"]["sim_metrics_path"] = str((export_dir / "sim_metrics.json").resolve())
+
         purge_orphans(bpy_mod=bpy_mod)
         saved = save_atomic_compressed_blend(step_blend_path, bpy_mod=bpy_mod)
         result["step_blend_path"] = str(saved)

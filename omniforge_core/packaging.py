@@ -13,6 +13,7 @@ from typing import Any
 REQUIRED_MANIFEST_FIELDS = ("schema_version", "id", "version", "type", "blender_version_min")
 EXCLUDED_DIR_NAMES = frozenset({"__pycache__", "tests", ".git", ".forge", ".pytest_cache"})
 EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo"})
+EXCLUDED_RELATIVE_PATHS = frozenset({"omniforge_core/blender_manifest.toml"})
 
 _ROOT_EXTENSION_INIT = '''"""Blender 5.3.1 Extension root entrypoint delegating to omniforge_core."""
 
@@ -57,6 +58,8 @@ def validate_blender_manifest(manifest_path: str | Path) -> dict[str, Any]:
 
 
 def _should_exclude(rel_path: Path) -> bool:
+    if rel_path.as_posix() in EXCLUDED_RELATIVE_PATHS:
+        return True
     for part in rel_path.parts:
         if part in EXCLUDED_DIR_NAMES or part.startswith(".venv"):
             return True
@@ -75,7 +78,8 @@ def build_blender_extension_zip(
     """Package omniforge_core/, playbooks/, and library/ into a clean Blender Extension .zip.
 
     Compatible with ``blender --command extension install-file``:
-    - Places validated ``blender_manifest.toml`` and a thin ``__init__.py`` at the archive root.
+    - Places validated ``blender_manifest.toml`` and a thin ``__init__.py`` at the archive root
+      (without duplicating ``omniforge_core/blender_manifest.toml``).
     - Includes ``omniforge_core/``, ``playbooks/``, and ``library/``.
     - Strictly excludes ``__pycache__``, ``*.pyc``, ``tests/``, ``.git/``, and ``.forge/``.
     - Verifies ZIP CRC integrity and importability of ``omniforge_core`` from an unpacked copy.
@@ -103,7 +107,7 @@ def build_blender_extension_zip(
             zf.writestr("__init__.py", _ROOT_EXTENSION_INIT)
             packaged_files.append("__init__.py")
 
-            # 2. Package omniforge_core/, playbooks/, library/
+            # 2. Package omniforge_core/, playbooks/, library/ (excluding duplicate manifest)
             for dirname in source_dirs:
                 base_dir = root / dirname
                 for fp in sorted(base_dir.rglob("*")):
@@ -122,8 +126,11 @@ def build_blender_extension_zip(
             if bad_member is not None:
                 raise RuntimeError(f"Corrupt ZIP member detected: {bad_member}")
             names = zf.namelist()
-            if "blender_manifest.toml" not in names:
-                raise RuntimeError("Root blender_manifest.toml missing from extension archive")
+            manifest_members = [n for n in names if Path(n).name == "blender_manifest.toml"]
+            if manifest_members != ["blender_manifest.toml"]:
+                raise RuntimeError(
+                    f"Expected exactly one root blender_manifest.toml in extension archive, got: {manifest_members}"
+                )
             for name in names:
                 parts = Path(name).parts
                 if any(p in EXCLUDED_DIR_NAMES for p in parts) or name.endswith((".pyc", ".pyo")):

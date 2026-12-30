@@ -10,7 +10,7 @@ from typing import Any, TextIO
 from . import cli
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "omniforge-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "omniforge-mcp", "version": "1.0.0"}
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {

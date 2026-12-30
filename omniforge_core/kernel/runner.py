@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from ..compat.compat_53 import (
     detect_cycles_compute_device,
+    disable_auto_run_scripts,
     purge_orphans,
     save_atomic_compressed_blend,
 )
@@ -25,7 +26,9 @@ from ..qa.checks import (
     check_existing_asset_mutation,
     check_export_bundle,
     check_mesh_or_collection,
+    check_objects_geometry,
     check_rig_animation,
+    check_simulation_bake,
 )
 from ..qa.contact_sheet import build_contact_sheet
 from ..qa.render_inspect import RenderInspectResult, render_inspect
@@ -75,6 +78,7 @@ class StepSpec:
     task_goal: str = ""
     target_refs: tuple[str, ...] = ()
     qa_profile: str | None = None
+    require_action: bool | None = None
 
 
 @dataclass
@@ -379,11 +383,13 @@ class ForgeRunner:
                 assert bpy_mod is not None
                 assert wres.step_blend_path is not None
                 assert before_digest is not None
+                disable_auto_run_scripts(bpy_mod)
                 bpy_mod.ops.wm.open_mainfile(
                     filepath=str(wres.step_blend_path),
                     load_ui=False,
                     use_scripts=False,
                 )
+                disable_auto_run_scripts(bpy_mod)
                 after_digest = capture_scene_digest(bpy_mod=bpy_mod)
                 owned_col = bpy_mod.data.collections.get(owned_col_name)
                 allowed_new = (
@@ -408,6 +414,57 @@ class ForgeRunner:
                     params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                     continue
 
+                # Geometric QA on mutated target objects (and any allowed new objects)
+                check_names = list(dict.fromkeys([*diff_report.mutated_targets, *allowed_new]))
+                target_objs = [
+                    bpy_mod.data.objects[name]
+                    for name in check_names
+                    if name in bpy_mod.data.objects
+                ]
+                geom_qa = check_objects_geometry(
+                    target_objs,
+                    socket=contract.output_socket,
+                    printable_cad=bool(contract.printable_cad or step.printable_cad_override),
+                    spatial_qa=step.spatial_qa,
+                )
+                if not geom_qa.passed:
+                    last_qa = geom_qa
+                    last_error = "; ".join(geom_qa.errors)
+                    rolled_back_id = _rollback_step_scene()
+                    params = self._attempt_repair(step, attempt, last_error, params, on_repair)
+                    continue
+
+                last_qa = QAResult(
+                    passed=True,
+                    socket=qa_res.socket,
+                    warnings=qa_res.warnings + geom_qa.warnings,
+                    metrics={**qa_res.metrics, "geometry_qa": geom_qa.metrics},
+                )
+
+                if step.render_inspect_mode:
+                    inspect_dir = self.forge_dir / "exports" / step.step_id / f"inspect_a{attempt}"
+                    inspect_res = render_inspect(
+                        inspect_dir,
+                        mode=step.render_inspect_mode,
+                        engine=step.render_engine,
+                        resolution=step.render_resolution,
+                        target_collection=None,
+                        bpy_mod=bpy_mod,
+                    )
+                    last_inspect = inspect_res
+                    if vlm_critic is not None:
+                        vlm_verdict = vlm_critic(
+                            step.step_id,
+                            inspect_res.image_paths,
+                            step.task_goal or contract.description,
+                        )
+                        last_vlm = vlm_verdict
+                        if not vlm_verdict.passed:
+                            last_error = vlm_verdict.to_feedback_text()
+                            rolled_back_id = _rollback_step_scene()
+                            params = self._attempt_repair(step, attempt, last_error, params, on_repair)
+                            continue
+
             elif contract.output_socket == "armature":
                 assert bpy_mod is not None
                 assert wres.step_blend_path is not None
@@ -419,9 +476,15 @@ class ForgeRunner:
                     bpy_mod=bpy_mod,
                 )
                 col = bpy_mod.data.collections.get(merge_res.collection_name)
+                if step.require_action is not None:
+                    effective_require_action = bool(step.require_action)
+                elif effective_qa_profile == "rig_static":
+                    effective_require_action = False
+                else:
+                    effective_require_action = effective_qa_profile == "rig_animation"
                 qa_res = check_rig_animation(
                     col,
-                    require_action=(effective_qa_profile != "default" or True),
+                    require_action=effective_require_action,
                     bpy_mod=bpy_mod,
                 )
                 last_qa = qa_res
@@ -454,6 +517,68 @@ class ForgeRunner:
                     rolled_back_id = _rollback_step_scene()
                     params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                     continue
+
+                if effective_qa_profile == "simulation_bake":
+                    sim_data: dict[str, Any] | None = None
+                    sim_path_raw = wres.extra.get("sim_metrics_path")
+                    if sim_path_raw and Path(str(sim_path_raw)).is_file():
+                        sim_data = json.loads(Path(str(sim_path_raw)).read_text(encoding="utf-8"))
+                    elif wres.export_dir is not None and (wres.export_dir / "sim_metrics.json").is_file():
+                        sim_data = json.loads((wres.export_dir / "sim_metrics.json").read_text(encoding="utf-8"))
+                    elif isinstance(wres.extra.get("sim_metrics"), dict):
+                        sim_data = dict(wres.extra["sim_metrics"])
+                    elif col is not None and "forge_sim_metrics" in col:
+                        raw_prop = col["forge_sim_metrics"]
+                        if isinstance(raw_prop, str):
+                            sim_data = json.loads(raw_prop)
+                        elif isinstance(raw_prop, dict):
+                            sim_data = dict(raw_prop)
+
+                    if sim_data is None:
+                        sim_qa = QAResult(
+                            passed=False,
+                            socket=contract.output_socket,
+                            errors=(
+                                "simulation_bake QA profile requires simulation metrics "
+                                "(sim_metrics.json, worker return verts_start/verts_end, or collection['forge_sim_metrics'])",
+                            ),
+                        )
+                    elif "verts_start" in sim_data and "verts_end" in sim_data:
+                        sim_qa = check_simulation_bake(
+                            sim_data["verts_start"],
+                            sim_data["verts_end"],
+                            min_displacement=float(sim_data.get("min_displacement", 1e-3)),
+                        )
+                    else:
+                        min_disp = float(sim_data.get("min_displacement", 1e-3))
+                        max_disp = float(sim_data.get("max_displacement_m", sim_data.get("max_displacement", 0.0)))
+                        has_nan = bool(sim_data.get("has_nan", False))
+                        sim_errs: list[str] = []
+                        if has_nan:
+                            sim_errs.append("Simulation bake produced NaN/Inf vertex coordinates")
+                        if not has_nan and max_disp < min_disp:
+                            sim_errs.append(
+                                f"Simulation bake has negligible deformation (max_displacement={max_disp:.6f}m < {min_disp}m)"
+                            )
+                        sim_qa = QAResult(
+                            passed=(len(sim_errs) == 0),
+                            socket=contract.output_socket,
+                            errors=tuple(sim_errs),
+                            metrics={"max_displacement_m": max_disp, "has_nan": has_nan},
+                        )
+
+                    if not sim_qa.passed:
+                        last_qa = sim_qa
+                        last_error = "; ".join(sim_qa.errors)
+                        rolled_back_id = _rollback_step_scene()
+                        params = self._attempt_repair(step, attempt, last_error, params, on_repair)
+                        continue
+                    last_qa = QAResult(
+                        passed=True,
+                        socket=qa_res.socket,
+                        warnings=qa_res.warnings + sim_qa.warnings,
+                        metrics={**qa_res.metrics, "simulation_bake": sim_qa.metrics},
+                    )
 
                 if step.render_inspect_mode:
                     inspect_dir = self.forge_dir / "exports" / step.step_id / f"inspect_a{attempt}"
@@ -678,7 +803,13 @@ def execute_deferred_gpu_jobs(
 
         in_blend = job.get("input_blend")
         if in_blend and Path(in_blend).is_file() and opened_blend != str(in_blend):
-            bpy_mod.ops.wm.open_mainfile(filepath=str(in_blend))
+            disable_auto_run_scripts(bpy_mod)
+            bpy_mod.ops.wm.open_mainfile(
+                filepath=str(in_blend),
+                load_ui=False,
+                use_scripts=False,
+            )
+            disable_auto_run_scripts(bpy_mod)
             opened_blend = str(in_blend)
 
         contract = load_cartridge_contract(cpath_str)

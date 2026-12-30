@@ -486,3 +486,389 @@ def test_batch_map_csv_cli_and_mcp(tmp_path: Path):
     assert mcp_data["ok"] is True
     assert mcp_data["succeeded_count"] == 1
     assert Path(mcp_data["batch_manifest_path"]).is_file()
+
+
+def _build_chair_and_table_with_materials() -> None:
+    """Create a live scene with HeroChair (ChairMat) and ForeignTable (TableMat) without setting use_nodes."""
+    _build_chair_and_table_scene()
+    for obj_name, mat_name, color in (
+        ("HeroChair", "ChairMat", (0.2, 0.4, 0.8, 1.0)),
+        ("ForeignTable", "TableMat", (0.8, 0.2, 0.2, 1.0)),
+    ):
+        mat = bpy.data.materials.new(mat_name)
+        bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        bsdf.inputs["Base Color"].default_value = color
+        bpy.data.objects[obj_name].data.materials.append(mat)
+    bpy.context.view_layer.update()
+
+
+def test_scoped_diff_tracks_modifiers_and_in_place_material_edits(tmp_path: Path):
+    # 1. Unauthorized modifier (BEVEL) added to ForeignTable outside target_refs -> UNAUTHORIZED_MUTATION + rollback
+    _build_chair_and_table_with_materials()
+    before_mod = capture_scene_digest(bpy_mod=bpy)
+
+    mod_cart = tmp_path / "edit_foreign_modifier"
+    _write_edit_cartridge(
+        mod_cart,
+        "edit_foreign_modifier",
+        """from __future__ import annotations
+import bpy
+
+def build(ctx, params):
+    bpy.data.objects["HeroChair"].location.x += 0.2
+    ft = bpy.data.objects["ForeignTable"]
+    bev = ft.modifiers.new(name="RogueBevel", type="BEVEL")
+    bev.width = 0.05
+    bev.segments = 3
+    return {"rogue_mod": True}
+""",
+        target_refs=["HeroChair"],
+    )
+    runner_mod = ForgeRunner(forge_dir=tmp_path / "forge_mod", python_executable=sys.executable, max_attempts=1)
+    rep_mod = runner_mod.run_dag(
+        [StepSpec(step_id="edit_mod_01", cartridge_dir=mod_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_mod.ok is False
+    assert "UNAUTHORIZED_MUTATION" in rep_mod.error
+    assert rep_mod.rolled_back_snapshot_id is not None
+    assert len(bpy.data.objects["ForeignTable"].modifiers) == 0
+    assert capture_scene_digest(bpy_mod=bpy) == before_mod
+
+    # 2. Unauthorized in-place Base Color edit on ForeignTable's TableMat -> UNAUTHORIZED_MUTATION + rollback
+    _build_chair_and_table_with_materials()
+    before_mat = capture_scene_digest(bpy_mod=bpy)
+
+    mat_rogue_cart = tmp_path / "edit_foreign_mat_inplace"
+    _write_edit_cartridge(
+        mat_rogue_cart,
+        "edit_foreign_mat_inplace",
+        """from __future__ import annotations
+import bpy
+
+def build(ctx, params):
+    bpy.data.objects["HeroChair"].location.x += 0.2
+    mat = bpy.data.objects["ForeignTable"].material_slots[0].material
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf.inputs["Base Color"].default_value = (0.05, 0.95, 0.1, 1.0)
+    return {"rogue_mat": True}
+""",
+        target_refs=["HeroChair"],
+    )
+    runner_mat = ForgeRunner(forge_dir=tmp_path / "forge_mat_rogue", python_executable=sys.executable, max_attempts=1)
+    rep_mat = runner_mat.run_dag(
+        [StepSpec(step_id="edit_mat_rogue_01", cartridge_dir=mat_rogue_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_mat.ok is False
+    assert "UNAUTHORIZED_MUTATION" in rep_mat.error
+    assert rep_mat.rolled_back_snapshot_id is not None
+    assert capture_scene_digest(bpy_mod=bpy) == before_mat
+
+    # 3. Allowed in-place Base Color recolor on HeroChair inside target_refs -> PASS (NOT NO_OP_MUTATION)
+    _build_chair_and_table_with_materials()
+    before_ok = capture_scene_digest(bpy_mod=bpy)
+
+    mat_ok_cart = tmp_path / "edit_chair_mat_inplace"
+    _write_edit_cartridge(
+        mat_ok_cart,
+        "edit_chair_mat_inplace",
+        """from __future__ import annotations
+import bpy
+
+def build(ctx, params):
+    mat = bpy.data.objects["HeroChair"].material_slots[0].material
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf.inputs["Base Color"].default_value = (0.9, 0.75, 0.1, 1.0)
+    return {"recolored": "HeroChair"}
+""",
+        target_refs=["HeroChair"],
+    )
+    runner_ok = ForgeRunner(forge_dir=tmp_path / "forge_mat_ok", python_executable=sys.executable, max_attempts=1)
+    rep_ok = runner_ok.run_dag(
+        [StepSpec(step_id="edit_mat_ok_01", cartridge_dir=mat_ok_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_ok.ok is True, f"Allowed in-place material edit failed: {rep_ok.error}"
+    assert rep_ok.qa_result is not None and rep_ok.qa_result.passed is True
+    assert "HeroChair" in rep_ok.qa_result.metrics["mutated_targets"]
+
+    after_ok = capture_scene_digest(bpy_mod=bpy)
+    assert after_ok["HeroChair"] != before_ok["HeroChair"]
+    assert after_ok["ForeignTable"] == before_ok["ForeignTable"]
+    chair_bsdf = next(
+        n for n in bpy.data.objects["HeroChair"].material_slots[0].material.node_tree.nodes
+        if n.type == "BSDF_PRINCIPLED"
+    )
+    assert round(float(chair_bsdf.inputs["Base Color"].default_value[0]), 2) == 0.9
+
+
+def test_scoped_edit_runs_geometry_qa_nan_rollback_and_render_inspect_vlm(tmp_path: Path):
+    from omniforge_core.qa.vlm_critic import VLMCritiqueVerdict
+
+    # 1. NaN vertex written to allowed HeroChair -> geometry QA in is_scoped_edit catches NaN and rolls back
+    _build_chair_and_table_scene()
+    before_nan = capture_scene_digest(bpy_mod=bpy)
+
+    nan_cart = tmp_path / "edit_chair_nan"
+    _write_edit_cartridge(
+        nan_cart,
+        "edit_chair_nan",
+        """from __future__ import annotations
+import bpy
+
+def build(ctx, params):
+    chair = bpy.data.objects["HeroChair"]
+    chair.data.vertices[0].co.z = float("nan")
+    chair.data.update()
+    return {"corrupted": True}
+""",
+        target_refs=["HeroChair"],
+    )
+    runner_nan = ForgeRunner(forge_dir=tmp_path / "forge_nan", python_executable=sys.executable, max_attempts=1)
+    rep_nan = runner_nan.run_dag(
+        [StepSpec(step_id="edit_nan_01", cartridge_dir=nan_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_nan.ok is False
+    assert "NaN" in rep_nan.error
+    assert rep_nan.rolled_back_snapshot_id is not None
+    assert capture_scene_digest(bpy_mod=bpy) == before_nan
+
+    # 2. Valid scoped edit with render_inspect_mode="hero_shot" + vlm_critic -> renders PNG and invokes critic
+    _build_chair_and_table_with_materials()
+    good_cart = tmp_path / "edit_chair_inspect"
+    _write_edit_cartridge(
+        good_cart,
+        "edit_chair_inspect",
+        """from __future__ import annotations
+import bpy
+
+def build(ctx, params):
+    chair = bpy.data.objects["HeroChair"]
+    chair.location.z += 0.25
+    return {"lifted": True}
+""",
+        target_refs=["HeroChair"],
+    )
+
+    critic_calls: list[tuple[str, list[Path], str]] = []
+
+    def _pass_critic(step_id: str, image_paths: tuple[Path, ...], goal: str) -> VLMCritiqueVerdict:
+        critic_calls.append((step_id, list(image_paths), goal))
+        return VLMCritiqueVerdict(passed=True, severity="PASS", summary="Scoped edit looks clean")
+
+    runner_insp = ForgeRunner(forge_dir=tmp_path / "forge_insp", python_executable=sys.executable, max_attempts=1)
+    rep_insp = runner_insp.run_dag(
+        [
+            StepSpec(
+                step_id="edit_insp_01",
+                cartridge_dir=good_cart,
+                render_inspect_mode="hero_shot",
+                render_resolution=(192, 192),
+                task_goal="Lift HeroChair by 0.25m",
+            )
+        ],
+        bpy_mod=bpy,
+        vlm_critic=_pass_critic,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_insp.ok is True, f"Scoped edit with render_inspect failed: {rep_insp.error}"
+    assert rep_insp.inspect_result is not None
+    assert len(rep_insp.inspect_result.image_paths) >= 1
+    assert all(p.is_file() and p.stat().st_size > 100 for p in rep_insp.inspect_result.image_paths)
+    assert len(critic_calls) == 1
+    assert critic_calls[0][0] == "edit_insp_01"
+    assert rep_insp.vlm_verdict is not None and rep_insp.vlm_verdict.passed is True
+
+
+def test_simulation_bake_runner_e2e_pass_and_fail(tmp_path: Path):
+    # 1. Zero-displacement "frozen" cloth cartridge -> FAIL + rollback via ForgeRunner
+    frozen_cart = tmp_path / "cloth_frozen_fail"
+    frozen_cart.mkdir()
+    (frozen_cart / "cartridge.json").write_text(
+        json.dumps(
+            {
+                "id": "cloth_frozen_fail",
+                "entrypoint": "cartridge.py:build",
+                "inputs": {},
+                "output_socket": "collection",
+                "qa_profile": "simulation_bake",
+                "description": "Zero-displacement cloth cartridge",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (frozen_cart / "cartridge.py").write_text(
+        """from __future__ import annotations
+import bmesh
+import bpy
+
+def build(ctx, params):
+    mesh = bpy.data.meshes.new("StaticClothMesh")
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=1.0)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new("StaticCloth", mesh)
+    ctx.collection.objects.link(obj)
+    verts = [[float(v.co.x), float(v.co.y), float(v.co.z)] for v in mesh.vertices]
+    return {"verts_start": verts, "verts_end": verts, "min_displacement": 0.01}
+""",
+        encoding="utf-8",
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    runner_fail = ForgeRunner(forge_dir=tmp_path / "forge_sim_fail", python_executable=sys.executable, max_attempts=1)
+    rep_fail = runner_fail.run_dag(
+        [StepSpec(step_id="sim_fail_01", cartridge_dir=frozen_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_fail.ok is False
+    assert "negligible deformation" in rep_fail.error
+    assert rep_fail.rolled_back_snapshot_id is not None
+    assert "forge::step::sim_fail_01" not in bpy.data.collections
+
+    # 2. Real headless simulate_cloth_and_freeze cartridge -> PASS via ForgeRunner
+    real_cart = tmp_path / "cloth_sim_pass"
+    real_cart.mkdir()
+    (real_cart / "cartridge.json").write_text(
+        json.dumps(
+            {
+                "id": "cloth_sim_pass",
+                "entrypoint": "cartridge.py:build",
+                "inputs": {},
+                "output_socket": "collection",
+                "qa_profile": "simulation_bake",
+                "description": "Real headless cloth simulation cartridge",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (real_cart / "cartridge.py").write_text(
+        """from __future__ import annotations
+import bmesh
+import bpy
+from omniforge_core.kernel.physics import simulate_cloth_and_freeze
+
+def build(ctx, params):
+    col_mesh = bpy.data.meshes.new("SimColliderMesh")
+    bm_c = bmesh.new()
+    bmesh.ops.create_cube(bm_c, size=1.0)
+    bmesh.ops.translate(bm_c, vec=(0.0, 0.0, 0.5), verts=bm_c.verts)
+    bm_c.to_mesh(col_mesh)
+    bm_c.free()
+    collider = bpy.data.objects.new("SimCollider", col_mesh)
+    ctx.collection.objects.link(collider)
+
+    cloth_mesh = bpy.data.meshes.new("SimClothMesh")
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=6, y_segments=6, size=1.0)
+    bmesh.ops.translate(bm, vec=(0.0, 0.0, 1.5), verts=bm.verts)
+    bm.to_mesh(cloth_mesh)
+    bm.free()
+    cloth_obj = bpy.data.objects.new("SimCloth", cloth_mesh)
+    ctx.collection.objects.link(cloth_obj)
+
+    return simulate_cloth_and_freeze(
+        cloth_obj,
+        frame_start=1,
+        frame_end=15,
+        collision_objs=[collider],
+        quality=5,
+        freeze_mesh=True,
+        bpy_mod=bpy,
+    )
+""",
+        encoding="utf-8",
+    )
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    runner_pass = ForgeRunner(forge_dir=tmp_path / "forge_sim_pass", python_executable=sys.executable, max_attempts=1)
+    rep_pass = runner_pass.run_dag(
+        [StepSpec(step_id="sim_pass_01", cartridge_dir=real_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_pass.ok is True, f"Valid cloth simulation_bake failed: {rep_pass.error}"
+    assert rep_pass.qa_result is not None and rep_pass.qa_result.passed is True
+    assert rep_pass.qa_result.metrics["simulation_bake"]["max_displacement_m"] > 0.05
+    assert "forge::step::sim_pass_01" in bpy.data.collections
+
+
+def test_armature_runner_require_action_false_and_rig_static(tmp_path: Path):
+    static_rig_cart = tmp_path / "static_rig_v1"
+    static_rig_cart.mkdir()
+    (static_rig_cart / "cartridge.json").write_text(
+        json.dumps(
+            {
+                "id": "static_rig_v1",
+                "entrypoint": "cartridge.py:build",
+                "inputs": {},
+                "output_socket": "armature",
+                "qa_profile": "rig_animation",
+                "description": "Static 2-bone armature without Action",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (static_rig_cart / "cartridge.py").write_text(
+        """from __future__ import annotations
+import bpy
+
+def build(ctx, params):
+    arm_data = bpy.data.armatures.new("StaticRigData")
+    arm_obj = bpy.data.objects.new("StaticRig", arm_data)
+    ctx.collection.objects.link(arm_obj)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    b1 = arm_data.edit_bones.new("Root")
+    b1.head = (0.0, 0.0, 0.0)
+    b1.tail = (0.0, 0.0, 0.8)
+    b2 = arm_data.edit_bones.new("Upper")
+    b2.head = (0.0, 0.0, 0.8)
+    b2.tail = (0.0, 0.0, 1.5)
+    b2.parent = b1
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return {"bones": 2}
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Default rig_animation profile requires an Action -> FAIL
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    runner_req = ForgeRunner(forge_dir=tmp_path / "forge_rig_req", python_executable=sys.executable, max_attempts=1)
+    rep_req = runner_req.run_dag(
+        [StepSpec(step_id="rig_req_01", cartridge_dir=static_rig_cart)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_req.ok is False
+    assert "no bound Action" in rep_req.error
+
+    # 2. Explicit StepSpec(require_action=False) -> PASS
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    runner_opt = ForgeRunner(forge_dir=tmp_path / "forge_rig_opt", python_executable=sys.executable, max_attempts=1)
+    rep_opt = runner_opt.run_dag(
+        [StepSpec(step_id="rig_opt_01", cartridge_dir=static_rig_cart, require_action=False)],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_opt.ok is True, f"Static rig with require_action=False failed: {rep_opt.error}"
+    assert rep_opt.qa_result is not None and rep_opt.qa_result.passed is True
+    assert rep_opt.qa_result.metrics["total_bones"] == 2
+
+    # 3. qa_profile="rig_static" -> PASS without Action
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    runner_st = ForgeRunner(forge_dir=tmp_path / "forge_rig_static", python_executable=sys.executable, max_attempts=1)
+    rep_st = runner_st.run_dag(
+        [StepSpec(step_id="rig_static_01", cartridge_dir=static_rig_cart, qa_profile="rig_static")],
+        bpy_mod=bpy,
+        emit_approval_gate=False,
+    )[0]
+    assert rep_st.ok is True, f"Static rig with qa_profile='rig_static' failed: {rep_st.error}"

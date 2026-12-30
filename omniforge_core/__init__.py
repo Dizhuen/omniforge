@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import logging
 
-__version__ = "0.2.5"
+__version__ = "1.0.0"
+
+bl_info = {
+    "name": "OmniForge Core",
+    "author": "OmniForge Contributors",
+    "version": (1, 0, 0),
+    "blender": (5, 3, 0),
+    "location": "View3D > Sidebar > OmniForge",
+    "description": "Pragmatic AI-agent execution kernel for Blender 5.3.1",
+    "category": "3D View",
+}
 
 _LOGGER = logging.getLogger(__name__)
 _CLEANUP_REGISTERED = False

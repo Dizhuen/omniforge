@@ -1,6 +1,6 @@
 [project]
 name = "omniforge-core"
-version = "0.1.0"
+version = "1.0.0"
 description = "Pragmatic AI-agent execution kernel for Blender 5.3.1"
 requires-python = "==3.13.*"
 dependencies = [

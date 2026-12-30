@@ -742,6 +742,78 @@ def check_export_bundle(
     )
 
 
+def check_objects_geometry(
+    objects: list[Any],
+    *,
+    socket: str = "collection",
+    printable_cad: bool = False,
+    spatial_qa: SpatialQAConfig | None = None,
+) -> QAResult:
+    """Validate geometry, finite transforms, non-manifold edges, and optional materials for specific objects."""
+    errors: list[str] = []
+    defects: list[dict[str, Any]] = []
+    checked_meshes: set[str] = set()
+    total_verts = 0
+    total_polys = 0
+    mesh_count = 0
+
+    for obj in objects:
+        if obj is None:
+            continue
+        role = obj.get("forge_role", "render_primary")
+        if role not in VALID_FORGE_ROLES:
+            errors.append(f"Object {obj.name!r} has invalid forge_role={role!r}")
+
+        if obj.type == "MESH" and obj.data is not None:
+            mesh_count += 1
+            obj_errs, m = _check_mesh_object(obj, printable_cad=printable_cad)
+            errors.extend(obj_errs)
+            total_verts += m["verts"]
+            total_polys += m["polys"]
+        elif obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+            if role == "render_primary" and bool(obj.hide_render):
+                errors.append(f"Primary instance object {obj.name!r} is hidden from render (hide_render=True)")
+            if not _is_finite_matrix(obj.matrix_world):
+                errors.append(f"Instance object {obj.name!r} has non-finite world transform")
+            for child_name, child_mesh, child_wmat, child_role, child_hide in _iter_referenced_meshes_with_matrix(obj):
+                if not _is_finite_matrix(child_wmat):
+                    errors.append(f"Mesh object '{obj.name}::{child_name}' has non-finite world transform")
+                if child_mesh.name not in checked_meshes:
+                    checked_meshes.add(child_mesh.name)
+                    inst_errs, m = _check_mesh_data(
+                        f"{obj.name}::{child_name}",
+                        child_mesh,
+                        child_wmat,
+                        printable_cad=printable_cad,
+                        role=child_role,
+                        hide_render=child_hide,
+                    )
+                    errors.extend(inst_errs)
+                    total_verts += m["verts"]
+                    total_polys += m["polys"]
+
+        if spatial_qa is not None and spatial_qa.check_materials and role == "render_primary":
+            for owner_name, mesh in _iter_referenced_meshes(obj):
+                has_mat = any(m is not None for m in mesh.materials)
+                if not has_mat:
+                    msg = f"missing_material: primary mesh {owner_name!r} ({mesh.name!r}) has no assigned material"
+                    errors.append(msg)
+                    defects.append({"code": "missing_material", "object": owner_name, "mesh": mesh.name})
+
+    return QAResult(
+        passed=(len(errors) == 0),
+        socket=socket,
+        errors=tuple(errors),
+        metrics={
+            "object_count": len(objects),
+            "mesh_count": mesh_count,
+            "total_verts": total_verts,
+            "total_polys": total_polys,
+            "defects": defects,
+        },
+    )
+
+
 def check_existing_asset_mutation(
     diff_report,
     *,
