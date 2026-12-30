@@ -1,4 +1,4 @@
-"""Automated technical QA checks for all 4 universal sockets."""
+"""Automated technical and spatial QA checks for all 4 universal sockets."""
 
 from __future__ import annotations
 
@@ -22,8 +22,90 @@ class QAResult:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class SpatialQAConfig:
+    """Optional spatial and material QA checks for assembled scenes/districts."""
+
+    check_overlap: bool = False
+    overlap_epsilon: float = 0.02
+    check_grounding: bool = False
+    ground_z: float = 0.0
+    ground_tolerance: float = 0.15
+    max_penetration: float = 0.25
+    check_materials: bool = False
+
+
 def _is_finite_vec(vec) -> bool:
     return all(math.isfinite(float(c)) for c in vec)
+
+
+def _expand_aabb_with_mesh(mesh, world_matrix, min_co: list[float], max_co: list[float]) -> bool:
+    if len(mesh.vertices) == 0:
+        return False
+    for v in mesh.vertices:
+        wco = world_matrix @ v.co
+        if not _is_finite_vec(wco):
+            return False
+        for i in range(3):
+            c = float(wco[i])
+            if c < min_co[i]:
+                min_co[i] = c
+            if c > max_co[i]:
+                max_co[i] = c
+    return True
+
+
+def _expand_aabb_for_object(
+    obj,
+    parent_matrix,
+    min_co: list[float],
+    max_co: list[float],
+    depth: int = 0,
+) -> bool:
+    if depth > 8:
+        return False
+    if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+        return False
+
+    world_mat = parent_matrix @ obj.matrix_world if parent_matrix is not None else obj.matrix_world
+
+    if obj.type == "MESH" and obj.data is not None:
+        return _expand_aabb_with_mesh(obj.data, world_mat, min_co, max_co)
+
+    if obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+        found_any = False
+        for child in obj.instance_collection.all_objects:
+            if _expand_aabb_for_object(child, world_mat, min_co, max_co, depth=depth + 1):
+                found_any = True
+        return found_any
+
+    return False
+
+
+def compute_object_world_aabb(obj) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+    """Compute world-space AABB for a MESH or a Collection-Instanced EMPTY."""
+    min_co = [math.inf, math.inf, math.inf]
+    max_co = [-math.inf, -math.inf, -math.inf]
+    if not _expand_aabb_for_object(obj, None, min_co, max_co, depth=0):
+        return None
+    if any(not math.isfinite(c) for c in min_co + max_co):
+        return None
+    return (
+        (round(min_co[0], 5), round(min_co[1], 5), round(min_co[2], 5)),
+        (round(max_co[0], 5), round(max_co[1], 5), round(max_co[2], 5)),
+    )
+
+
+def _iter_referenced_meshes(obj, depth: int = 0):
+    if depth > 8:
+        return
+    if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+        return
+    if obj.type == "MESH" and obj.data is not None:
+        yield obj.name, obj.data
+    elif obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+        for child in obj.instance_collection.all_objects:
+            yield from _iter_referenced_meshes(child, depth=depth + 1)
 
 
 def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], dict[str, Any]]:
@@ -36,7 +118,6 @@ def _check_mesh_object(obj, *, printable_cad: bool = False) -> tuple[list[str], 
         errors.append(f"Mesh object {obj.name!r} has empty geometry (verts={vert_count}, polys={poly_count})")
         return errors, {"verts": vert_count, "polys": poly_count}
 
-    # Check vertices for NaN/Inf and compute world bounds
     min_co = [math.inf, math.inf, math.inf]
     max_co = [-math.inf, -math.inf, -math.inf]
     mw = obj.matrix_world
@@ -92,10 +173,12 @@ def check_mesh_or_collection(
     *,
     socket: str = "collection",
     printable_cad: bool = False,
+    spatial_qa: SpatialQAConfig | None = None,
 ) -> QAResult:
-    """Validate 'mesh' or 'collection' socket outputs in Blender."""
+    """Validate 'mesh' or 'collection' socket outputs, plus optional spatial/material checks."""
     errors: list[str] = []
     warnings_list: list[str] = []
+    defects: list[dict[str, Any]] = []
 
     if collection is None:
         return QAResult(passed=False, socket=socket, errors=("Owned collection is None",))
@@ -109,12 +192,17 @@ def check_mesh_or_collection(
         )
 
     mesh_objs = [o for o in objects if o.type == "MESH"]
+    inst_objs = [
+        o for o in objects
+        if o.type == "EMPTY" and o.instance_type == "COLLECTION" and o.instance_collection is not None
+    ]
     if socket == "mesh" and not mesh_objs:
         errors.append(f"Socket 'mesh' requires at least one MESH object in {collection.name!r}")
 
     total_verts = 0
     total_polys = 0
     render_primary_count = 0
+    world_aabbs: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {}
 
     for obj in objects:
         role = obj.get("forge_role", "render_primary")
@@ -129,6 +217,75 @@ def check_mesh_or_collection(
             total_verts += m["verts"]
             total_polys += m["polys"]
 
+        if role == "render_primary" and (obj.type == "MESH" or obj in inst_objs):
+            aabb = compute_object_world_aabb(obj)
+            if aabb is not None:
+                world_aabbs[obj.name] = aabb
+
+    # Optional spatial & material QA checks
+    if spatial_qa is not None:
+        non_ground = [
+            o for o in objects
+            if o.name in world_aabbs and not bool(o.get("forge_ground", False))
+        ]
+
+        if spatial_qa.check_overlap:
+            eps = float(spatial_qa.overlap_epsilon)
+            for i in range(len(non_ground)):
+                oa = non_ground[i]
+                amin, amax = world_aabbs[oa.name]
+                for j in range(i + 1, len(non_ground)):
+                    ob = non_ground[j]
+                    bmin, bmax = world_aabbs[ob.name]
+                    dx = min(amax[0], bmax[0]) - max(amin[0], bmin[0])
+                    dy = min(amax[1], bmax[1]) - max(amin[1], bmin[1])
+                    dz = min(amax[2], bmax[2]) - max(amin[2], bmin[2])
+                    if dx > eps and dy > eps and dz > eps:
+                        msg = (
+                            f"clipping: objects {oa.name!r} and {ob.name!r} overlap "
+                            f"(dx={dx:.3f}m, dy={dy:.3f}m, dz={dz:.3f}m)"
+                        )
+                        errors.append(msg)
+                        defects.append(
+                            {
+                                "code": "clipping",
+                                "objects": [oa.name, ob.name],
+                                "overlap_m": [round(dx, 4), round(dy, 4), round(dz, 4)],
+                            }
+                        )
+
+        if spatial_qa.check_grounding:
+            gz = float(spatial_qa.ground_z)
+            tol = float(spatial_qa.ground_tolerance)
+            pen = float(spatial_qa.max_penetration)
+            for o in non_ground:
+                omin, _ = world_aabbs[o.name]
+                zmin = omin[2]
+                if zmin > gz + tol:
+                    msg = f"floating: object {o.name!r} min_z={zmin:.3f}m > ground_z+{tol:.3f}m"
+                    errors.append(msg)
+                    defects.append({"code": "floating", "object": o.name, "min_z": zmin})
+                elif zmin < gz - pen:
+                    msg = f"sunken: object {o.name!r} min_z={zmin:.3f}m < ground_z-{pen:.3f}m"
+                    errors.append(msg)
+                    defects.append({"code": "sunken", "object": o.name, "min_z": zmin})
+
+        if spatial_qa.check_materials:
+            checked_meshes = set()
+            for o in objects:
+                if o.get("forge_role", "render_primary") != "render_primary":
+                    continue
+                for owner_name, mesh in _iter_referenced_meshes(o):
+                    key = (owner_name, mesh.name)
+                    if key in checked_meshes:
+                        continue
+                    checked_meshes.add(key)
+                    has_mat = any(m is not None for m in mesh.materials)
+                    if not has_mat:
+                        msg = f"missing_material: primary mesh {owner_name!r} ({mesh.name!r}) has no assigned material"
+                        errors.append(msg)
+                        defects.append({"code": "missing_material", "object": owner_name, "mesh": mesh.name})
+
     if render_primary_count == 0:
         warnings_list.append("Collection has no objects with forge_role='render_primary'")
 
@@ -140,9 +297,12 @@ def check_mesh_or_collection(
         metrics={
             "object_count": len(objects),
             "mesh_count": len(mesh_objs),
+            "instance_count": len(inst_objs),
             "total_verts": total_verts,
             "total_polys": total_polys,
             "render_primary_count": render_primary_count,
+            "world_aabbs": world_aabbs,
+            "defects": defects,
         },
     )
 

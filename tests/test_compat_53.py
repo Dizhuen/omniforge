@@ -97,7 +97,7 @@ def test_atomic_compressed_save_append_and_orphans_purge(tmp_path: Path):
     assert saved.stat().st_size > 0
     # Verify compressed header (Zstandard magic 0x28 0xB5 0x2F 0xFD or gzip)
     magic = saved.read_bytes()[:4]
-    assert magic in (b"\x28\xb5\x2f\xfd", b"\x1f\x8b\x08\x00") or magic[:4] == b"BLEN"
+    assert magic[:4] == b"\x28\xb5\x2f\xfd" or magic[:2] == b"\x1f\x8b", f"Expected compressed blend magic, got {magic!r}"
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     appended = append_collection_from_blend(saved, "forge::step::compat_test", link=False, bpy_mod=bpy)

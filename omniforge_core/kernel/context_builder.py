@@ -71,38 +71,61 @@ def build_stage2_codegen_context(
     extra_snippets: str | None = None,
     max_tokens: int = STAGE2_MAX_TOKENS,
 ) -> str:
-    """Build Stage 2 code generation / repair prompt context (target <= 12 000 tokens)."""
-    sections: list[str] = [
+    """Build Stage 2 code generation / repair prompt context (target <= max_tokens).
+
+    Never slices through the Tier 0 Contract JSON block. When the prompt exceeds
+    `max_tokens`, optional sections are progressively truncated or dropped in reverse
+    priority order while keeping the contract JSON syntactically valid.
+    """
+    contract_json = json.dumps(contract.to_dict(), indent=2, ensure_ascii=False)
+    core_sections = [
         "# OmniForge Stage 2 Cartridge Codegen Context",
-        "## Tier 0 Contract",
-        json.dumps(contract.to_dict(), indent=2, ensure_ascii=False),
-        "## Blender 5.3.1 API Rules",
-        COMPAT_53_SNIPPETS.strip(),
+        f"## Tier 0 Contract\n{contract_json}",
     ]
+    api_section = f"## Blender 5.3.1 API Rules\n{COMPAT_53_SNIPPETS.strip()}"
 
-    if extra_snippets:
-        sections.extend(["## Additional Verified Snippets", extra_snippets.strip()])
-
-    if scene_context:
-        sections.extend([
-            "## Current Scene Context",
-            json.dumps(scene_context, indent=2, ensure_ascii=False),
-        ])
-
+    # Optional sections ordered from highest retention priority to lowest
+    optional_items: list[tuple[str, str]] = []
     if repair_traceback:
-        sections.extend([
-            "## Repair: Last Execution Traceback",
-            repair_traceback.strip()[-4000:],
-        ])
-
+        optional_items.append(("## Repair: Last Execution Traceback", repair_traceback.strip()[-4000:]))
     if vlm_feedback:
-        sections.extend([
-            "## Repair: VLM Visual Critique",
-            vlm_feedback.strip()[-2000:],
-        ])
+        optional_items.append(("## Repair: VLM Visual Critique", vlm_feedback.strip()[-2000:]))
+    if scene_context:
+        optional_items.append(
+            ("## Current Scene Context", json.dumps(scene_context, indent=2, ensure_ascii=False))
+        )
+    if extra_snippets:
+        optional_items.append(("## Additional Verified Snippets", extra_snippets.strip()))
 
-    text = "\n\n".join(sections)
-    if estimate_tokens(text) > max_tokens:
-        max_chars = int(max_tokens * 3.5)
-        text = text[:max_chars]
-    return text
+    def _assemble(include_api: bool, opt_list: list[tuple[str, str]]) -> str:
+        parts = list(core_sections)
+        if include_api:
+            parts.append(api_section)
+        for heading, body in opt_list:
+            parts.append(f"{heading}\n{body}")
+        return "\n\n".join(parts)
+
+    candidate = _assemble(True, optional_items)
+    if estimate_tokens(candidate) <= max_tokens:
+        return candidate
+
+    # Trim/drop lowest-priority optional sections first, never touching core contract JSON
+    trimmed = list(optional_items)
+    while trimmed and estimate_tokens(_assemble(True, trimmed)) > max_tokens:
+        heading, body = trimmed[-1]
+        base_without_last = _assemble(True, trimmed[:-1])
+        remaining_tokens = max_tokens - estimate_tokens(base_without_last) - estimate_tokens(heading) - 10
+        if remaining_tokens > 30:
+            max_body_chars = int(remaining_tokens * 3.5) - 20
+            if max_body_chars > 40:
+                trimmed[-1] = (heading, body[:max_body_chars].rstrip() + "\n...[truncated]")
+                if estimate_tokens(_assemble(True, trimmed)) <= max_tokens:
+                    return _assemble(True, trimmed)
+        trimmed.pop()
+
+    candidate = _assemble(True, trimmed)
+    if estimate_tokens(candidate) <= max_tokens:
+        return candidate
+
+    # Last resort: drop API snippets but keep valid Tier 0 Contract JSON intact
+    return _assemble(False, [])

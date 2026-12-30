@@ -1,5 +1,6 @@
 """DAG step runner with VM concurrency discipline (max_concurrent_heavy_workers=1),
-VLM visual critique loop (Circuit Breaker up to 3 attempts), and Approval Gate emission.
+guaranteed rollback on failure, repair loop for all 4 sockets, VLM visual critique,
+strict GPU-offload enforcement, and Approval Gate emission.
 """
 
 from __future__ import annotations
@@ -9,8 +10,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..compat.compat_53 import purge_orphans, save_atomic_compressed_blend
 from ..qa.checks import (
     QAResult,
+    SpatialQAConfig,
     check_data_table,
     check_export_bundle,
     check_mesh_or_collection,
@@ -30,8 +33,8 @@ from ..sandbox.worker import (
     run_cartridge_in_subprocess,
 )
 from .contracts import CartridgeContract, load_cartridge_contract
-from .merge import MergeResult, merge_step_output
-from .snapshot import SnapshotManager
+from .merge import MergeResult, merge_step_output, remove_step_collection
+from .snapshot import SnapshotManager, SnapshotRecord
 
 MAX_CIRCUIT_BREAKER_ATTEMPTS = 3
 _HEAVY_WORKER_LOCK = threading.Semaphore(1)
@@ -49,6 +52,7 @@ class StepSpec:
     render_resolution: tuple[int, int] = (384, 384)
     estimated_scene_mib: float = 0.0
     required_table_keys: tuple[str, ...] = ()
+    spatial_qa: SpatialQAConfig | None = None
     task_goal: str = ""
 
 
@@ -63,6 +67,8 @@ class StepExecutionReport:
     inspect_result: RenderInspectResult | None = None
     vlm_verdict: VLMCritiqueVerdict | None = None
     needs_user_intervention: bool = False
+    deferred_to_gpu_host: bool = False
+    rolled_back_snapshot_id: str | None = None
     error: str = ""
 
 
@@ -95,7 +101,7 @@ def _topological_sort(steps: list[StepSpec]) -> list[StepSpec]:
 
 
 class ForgeRunner:
-    """Executes a DAG of OmniForge cartridges with isolation, QA, VLM loop, and append-only merge."""
+    """Executes a DAG of OmniForge cartridges with isolation, QA, VLM loop, and rollback."""
 
     def __init__(
         self,
@@ -105,6 +111,8 @@ class ForgeRunner:
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
         max_rss_mib: float = DEFAULT_MAX_RSS_MIB,
         max_attempts: int = MAX_CIRCUIT_BREAKER_ATTEMPTS,
+        use_bwrap: bool = False,
+        vm_strict_mode: bool = False,
     ):
         self.forge_dir = Path(forge_dir).resolve()
         self.forge_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +120,8 @@ class ForgeRunner:
         self.timeout_sec = timeout_sec
         self.max_rss_mib = max_rss_mib
         self.max_attempts = max(1, min(int(max_attempts), MAX_CIRCUIT_BREAKER_ATTEMPTS))
+        self.use_bwrap = bool(use_bwrap)
+        self.vm_strict_mode = bool(vm_strict_mode)
         self.snapshots = SnapshotManager(self.forge_dir)
 
     def run_dag(
@@ -124,6 +134,7 @@ class ForgeRunner:
         vlm_critic: VLMCriticFn | None = None,
         stage_name: str = "stage_run",
         emit_approval_gate: bool = True,
+        save_final_blend_path: str | Path | None = None,
     ) -> list[StepExecutionReport]:
         """Execute steps in topological order, strictly 1 heavy worker at a time."""
         ordered = _topological_sort(steps)
@@ -131,16 +142,19 @@ class ForgeRunner:
             s.step_id: load_cartridge_contract(s.cartridge_dir) for s in ordered
         }
 
-        # Write .forge/job_manifest.json up front
-        job_entries: list[JobEntry] = [
-            classify_job(
+        job_entries_by_id: dict[str, JobEntry] = {
+            s.step_id: classify_job(
                 s.step_id,
                 contracts[s.step_id],
                 estimated_scene_mib=s.estimated_scene_mib,
             )
             for s in ordered
-        ]
-        write_job_manifest(self.forge_dir, job_entries, max_concurrent_heavy_workers=1)
+        }
+        write_job_manifest(
+            self.forge_dir,
+            [job_entries_by_id[s.step_id] for s in ordered],
+            max_concurrent_heavy_workers=1,
+        )
 
         if create_pre_snapshot and bpy_mod is not None:
             self.snapshots.create_snapshot(label="pre_dag", bpy_mod=bpy_mod)
@@ -148,8 +162,23 @@ class ForgeRunner:
         reports: list[StepExecutionReport] = []
         scene_metadata: dict[str, Any] = {"completed_steps": []}
         all_inspect_images: list[Path] = []
+        all_succeeded = True
 
         for step in ordered:
+            job_entry = job_entries_by_id[step.step_id]
+            if self.vm_strict_mode and job_entry.target_host == "gpu_host":
+                rep = StepExecutionReport(
+                    step_id=step.step_id,
+                    ok=False,
+                    attempts=0,
+                    needs_user_intervention=False,
+                    deferred_to_gpu_host=True,
+                    error=f"Deferred to gpu_host per job_manifest policy ({job_entry.reason})",
+                )
+                reports.append(rep)
+                all_succeeded = False
+                break
+
             contract = contracts[step.step_id]
             report = self._run_single_step(
                 step,
@@ -163,8 +192,12 @@ class ForgeRunner:
             if report.inspect_result is not None:
                 all_inspect_images.extend(report.inspect_result.image_paths)
             if not report.ok:
+                all_succeeded = False
                 break
             scene_metadata["completed_steps"].append(step.step_id)
+
+        if all_succeeded and save_final_blend_path is not None and bpy_mod is not None:
+            save_atomic_compressed_blend(save_final_blend_path, bpy_mod=bpy_mod)
 
         if emit_approval_gate:
             contact_sheet_path: Path | None = None
@@ -180,6 +213,7 @@ class ForgeRunner:
                     "step_id": r.step_id,
                     "ok": r.ok,
                     "attempts": r.attempts,
+                    "deferred_to_gpu_host": r.deferred_to_gpu_host,
                     "vlm_severity": r.vlm_verdict.severity if r.vlm_verdict else None,
                     "vlm_summary": r.vlm_verdict.summary if r.vlm_verdict else None,
                     "error": r.error or None,
@@ -194,6 +228,20 @@ class ForgeRunner:
             )
 
         return reports
+
+    def _attempt_repair(
+        self,
+        step: StepSpec,
+        attempt: int,
+        error_text: str,
+        params: dict[str, Any],
+        on_repair: Callable[[StepSpec, int, str], dict[str, Any] | None] | None,
+    ) -> dict[str, Any]:
+        if attempt < self.max_attempts and on_repair is not None:
+            updated = on_repair(step, attempt, error_text)
+            if updated is not None:
+                return dict(updated)
+        return params
 
     def _run_single_step(
         self,
@@ -212,6 +260,19 @@ class ForgeRunner:
         last_inspect: RenderInspectResult | None = None
         last_vlm: VLMCritiqueVerdict | None = None
 
+        mutates_scene = contract.output_socket in ("mesh", "collection", "export_bundle")
+        pre_step_snap: SnapshotRecord | None = None
+        if mutates_scene:
+            if bpy_mod is None and contract.output_socket in ("mesh", "collection"):
+                import bpy as bpy_mod  # type: ignore
+            if bpy_mod is not None:
+                pre_step_snap = self.snapshots.create_snapshot(
+                    label=f"pre_step_{step.step_id}",
+                    bpy_mod=bpy_mod,
+                )
+
+        owned_col_name = f"forge::step::{step.step_id}"
+
         for attempt in range(1, self.max_attempts + 1):
             with _HEAVY_WORKER_LOCK:
                 wres = run_cartridge_in_subprocess(
@@ -224,28 +285,23 @@ class ForgeRunner:
                     python_executable=self.python_executable,
                     timeout_sec=self.timeout_sec,
                     max_rss_mib=self.max_rss_mib,
+                    use_bwrap=self.use_bwrap,
                 )
             last_worker = wres
 
             if not wres.ok:
                 last_error = wres.error or "Worker execution failed"
-                if attempt < self.max_attempts and on_repair is not None:
-                    updated = on_repair(step, attempt, wres.traceback_text or last_error)
-                    if updated is not None:
-                        params = updated
-                        continue
-                if attempt == self.max_attempts:
-                    break
+                params = self._attempt_repair(
+                    step, attempt, wres.traceback_text or last_error, params, on_repair
+                )
                 continue
 
-            # Run socket-specific QA + append-only merge
             merge_res: MergeResult | None = None
             inspect_res: RenderInspectResult | None = None
             vlm_verdict: VLMCritiqueVerdict | None = None
 
             if contract.output_socket in ("mesh", "collection"):
-                if bpy_mod is None:
-                    import bpy as bpy_mod  # type: ignore
+                assert bpy_mod is not None
                 assert wres.step_blend_path is not None
                 merge_res = merge_step_output(
                     step_id=step.step_id,
@@ -259,17 +315,14 @@ class ForgeRunner:
                     col,
                     socket=contract.output_socket,
                     printable_cad=contract.printable_cad,
+                    spatial_qa=step.spatial_qa,
                 )
                 last_qa = qa_res
                 if not qa_res.passed:
                     last_error = "; ".join(qa_res.errors)
-                    if attempt < self.max_attempts and on_repair is not None:
-                        updated = on_repair(step, attempt, last_error)
-                        if updated is not None:
-                            params = updated
-                            continue
-                    if attempt == self.max_attempts:
-                        break
+                    remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
+                    purge_orphans(bpy_mod=bpy_mod)
+                    params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                     continue
 
                 if step.render_inspect_mode:
@@ -292,13 +345,9 @@ class ForgeRunner:
                         last_vlm = vlm_verdict
                         if not vlm_verdict.passed:
                             last_error = vlm_verdict.to_feedback_text()
-                            if attempt < self.max_attempts and on_repair is not None:
-                                updated = on_repair(step, attempt, last_error)
-                                if updated is not None:
-                                    params = updated
-                                    continue
-                            if attempt == self.max_attempts:
-                                break
+                            remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
+                            purge_orphans(bpy_mod=bpy_mod)
+                            params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                             continue
 
             elif contract.output_socket == "data_table":
@@ -310,6 +359,7 @@ class ForgeRunner:
                 last_qa = qa_res
                 if not qa_res.passed:
                     last_error = "; ".join(qa_res.errors)
+                    params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                     continue
 
             elif contract.output_socket == "export_bundle":
@@ -321,6 +371,7 @@ class ForgeRunner:
                 last_qa = qa_res
                 if not qa_res.passed:
                     last_error = "; ".join(qa_res.errors)
+                    params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                     continue
                 if wres.step_blend_path and wres.step_blend_path.is_file() and bpy_mod is not None:
                     merge_res = merge_step_output(
@@ -351,13 +402,9 @@ class ForgeRunner:
                             last_vlm = vlm_verdict
                             if not vlm_verdict.passed:
                                 last_error = vlm_verdict.to_feedback_text()
-                                if attempt < self.max_attempts and on_repair is not None:
-                                    updated = on_repair(step, attempt, last_error)
-                                    if updated is not None:
-                                        params = updated
-                                        continue
-                                if attempt == self.max_attempts:
-                                    break
+                                remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
+                                purge_orphans(bpy_mod=bpy_mod)
+                                params = self._attempt_repair(step, attempt, last_error, params, on_repair)
                                 continue
 
             return StepExecutionReport(
@@ -372,6 +419,16 @@ class ForgeRunner:
                 needs_user_intervention=False,
             )
 
+        # All attempts failed -> guarantee clean scene state via pre_step snapshot rollback
+        rolled_back_id: str | None = None
+        if bpy_mod is not None:
+            if pre_step_snap is not None:
+                self.snapshots.rollback(pre_step_snap.snapshot_id, bpy_mod=bpy_mod)
+                rolled_back_id = pre_step_snap.snapshot_id
+            else:
+                remove_step_collection(owned_col_name, bpy_mod=bpy_mod)
+                purge_orphans(bpy_mod=bpy_mod)
+
         return StepExecutionReport(
             step_id=step.step_id,
             ok=False,
@@ -381,5 +438,6 @@ class ForgeRunner:
             inspect_result=last_inspect,
             vlm_verdict=last_vlm,
             needs_user_intervention=True,
+            rolled_back_snapshot_id=rolled_back_id,
             error=last_error,
         )

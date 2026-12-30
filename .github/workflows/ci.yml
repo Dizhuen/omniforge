@@ -1,4 +1,4 @@
-name: OmniForge Phase 1 CI
+name: OmniForge CI (Blender 5.3.1)
 
 on:
   push:
@@ -14,10 +14,11 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: false
-      - name: Install headless OpenGL/EGL libraries for Blender Workbench
+      - name: Install headless OpenGL/EGL libraries and bubblewrap
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libegl1 libgl1 libgl1-mesa-dri libx11-6 libxi6 libxrender1 libxxf86vm1 libxfixes3 xvfb
+          sudo apt-get install -y -qq bubblewrap libegl1 libgl1 libgl1-mesa-dri libx11-6 libxi6 libxrender1 libxxf86vm1 libxfixes3 xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Set up Python 3.13 and bpy==5.3.1
         run: |
           uv venv --python 3.13 .venv
@@ -30,4 +31,4 @@ jobs:
           GALLIUM_DRIVER: "llvmpipe"
         run: |
           mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
-          xvfb-run -a .venv/bin/pytest -v
+          xvfb-run -a .venv/bin/pytest -vv -rs

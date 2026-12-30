@@ -1,4 +1,4 @@
-"""Asset Library kitbashing helpers for Blender 5.3.1."""
+"""Asset Library marking and true Collection Instancing / kitbashing for Blender 5.3.1."""
 
 from __future__ import annotations
 
@@ -34,20 +34,16 @@ def save_asset_library_blend(
     return save_atomic_compressed_blend(target_blend, bpy_mod=bpy_mod)
 
 
-def kitbash_collection_from_library(
+def _load_or_reuse_asset_collection(
     library_blend: str | Path,
     asset_collection_name: str,
-    target_collection,
     *,
-    location: tuple[float, float, float] = (0.0, 0.0, 0.0),
-    rotation_z_rad: float = 0.0,
-    scale: float = 1.0,
-    instance_name: str | None = None,
-    bpy_mod=None,
+    bpy_mod,
 ):
-    """Append a modular asset collection from a .blend library and place it via an Empty/Collection instance or copied objects."""
-    if bpy_mod is None:
-        import bpy as bpy_mod  # type: ignore
+    """Load an asset collection from .blend once and reuse it on subsequent placements."""
+    existing = bpy_mod.data.collections.get(asset_collection_name)
+    if existing is not None:
+        return existing
 
     src = Path(library_blend).resolve()
     if not src.is_file():
@@ -62,26 +58,70 @@ def kitbash_collection_from_library(
         data_to.collections = [asset_collection_name]
 
     loaded_col = data_to.collections[0]
-    placed_objects = []
+    return loaded_col
+
+
+def kitbash_collection_from_library(
+    library_blend: str | Path,
+    asset_collection_name: str,
+    target_collection,
+    *,
+    location: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rotation_z_rad: float = 0.0,
+    scale: float = 1.0,
+    instance_name: str | None = None,
+    realize: bool = False,
+    bpy_mod=None,
+):
+    """Place a modular asset collection from a .blend library into target_collection.
+
+    - Default (`realize=False`): true Collection Instancing. Loads the source collection
+      once (zero mesh/material duplication across placements) and creates an Empty object
+      with `instance_type = 'COLLECTION'` and `instance_collection = source_col`.
+    - Realized mode (`realize=True`): duplicates child objects into `target_collection`
+      and transforms them via a single parent pivot matrix
+      `T(location) @ Rz(rotation_z_rad) @ S(scale) @ obj.matrix_world`, preserving
+      strict relative geometry and inter-part distances.
+    """
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    from mathutils import Matrix  # type: ignore
+
+    source_col = _load_or_reuse_asset_collection(
+        library_blend=library_blend,
+        asset_collection_name=asset_collection_name,
+        bpy_mod=bpy_mod,
+    )
     prefix = instance_name or asset_collection_name
 
-    for idx, obj in enumerate(list(loaded_col.all_objects)):
-        obj.name = f"{prefix}_{idx}_{obj.name}"
-        obj.location = (
-            obj.location.x * scale + location[0],
-            obj.location.y * scale + location[1],
-            obj.location.z * scale + location[2],
-        )
-        obj.rotation_euler.z += float(rotation_z_rad)
-        obj.scale = (
-            obj.scale.x * scale,
-            obj.scale.y * scale,
-            obj.scale.z * scale,
-        )
-        if obj.name not in target_collection.objects:
-            target_collection.objects.link(obj)
-        placed_objects.append(obj)
+    if not realize:
+        inst_obj = bpy_mod.data.objects.new(prefix, None)
+        inst_obj.instance_type = "COLLECTION"
+        inst_obj.instance_collection = source_col
+        inst_obj.location = (float(location[0]), float(location[1]), float(location[2]))
+        inst_obj.rotation_euler = (0.0, 0.0, float(rotation_z_rad))
+        inst_obj.scale = (float(scale), float(scale), float(scale))
+        inst_obj["forge_role"] = "render_primary"
+        inst_obj["forge_owner"] = target_collection.name
+        target_collection.objects.link(inst_obj)
+        return [inst_obj]
 
-    # Remove the temporary imported container collection (objects now live in target_collection)
-    bpy_mod.data.collections.remove(loaded_col)
+    pivot_mat = (
+        Matrix.Translation((float(location[0]), float(location[1]), float(location[2])))
+        @ Matrix.Rotation(float(rotation_z_rad), 4, "Z")
+        @ Matrix.Scale(float(scale), 4)
+    )
+
+    placed_objects = []
+    for idx, src_obj in enumerate(list(source_col.all_objects)):
+        dup = src_obj.copy()
+        dup.name = f"{prefix}_{idx}_{src_obj.name}"
+        dup.matrix_world = pivot_mat @ src_obj.matrix_world
+        dup["forge_owner"] = target_collection.name
+        if "forge_role" not in dup:
+            dup["forge_role"] = "render_primary"
+        target_collection.objects.link(dup)
+        placed_objects.append(dup)
+
     return placed_objects

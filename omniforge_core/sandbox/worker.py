@@ -1,14 +1,11 @@
 """Headless ephemeral worker for executing OmniForge cartridges in isolated subprocesses.
 
-Can be invoked in two roles:
-1. Controller side: ``run_cartridge_in_subprocess(...)`` spawns a fresh Python/bpy
-   subprocess with workspace-scoped TMPDIR/XDG_CACHE_HOME, hard wall-clock timeout,
-   and a Linux VmRSS memory watchdog that sends SIGKILL on breach.
-2. Worker side (``python -m omniforge_core.sandbox.worker --payload <json>``):
-   loads Blender 5.3.1 headless with ``use_scripts=False``, executes the cartridge
-   inside an isolated ``forge::step::<step_id>`` collection, writes the step ``.blend``
-   (for ``mesh`` / ``collection``) or artifacts + SHA-256 manifest (for ``data_table`` /
-   ``export_bundle``), and exits cleanly.
+Isolation model:
+- Default: process-level isolation (ephemeral subprocess, use_scripts=False, wall-clock
+  timeout, PGID-wide VmRSS memory watchdog with SIGKILL, workspace-scoped TMPDIR/cache).
+  This provides crash/timeout/RAM isolation without OS-level network sandboxing.
+- Optional Linux hardening (`use_bwrap=True`): wraps the subprocess in `bubblewrap`
+  with `--ro-bind / /`, writable `--bind <forge_dir> <forge_dir>`, and `--unshare-net`.
 """
 
 from __future__ import annotations
@@ -18,6 +15,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -56,18 +54,59 @@ class WorkerResult:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _read_proc_rss_mib(pid: int) -> float:
-    """Read VmRSS in MiB from /proc/<pid>/status (Linux)."""
+def _read_single_pid_rss_kb(pid: int) -> int:
     status_path = Path(f"/proc/{pid}/status")
     try:
         for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             if line.startswith("VmRSS:"):
                 parts = line.split()
                 if len(parts) >= 2:
-                    return int(parts[1]) / 1024.0
+                    return int(parts[1])
     except OSError:
+        return 0
+    return 0
+
+
+def _read_proc_pgid(pid: int) -> int | None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        content = stat_path.read_text(encoding="utf-8", errors="ignore")
+        rparen = content.rfind(")")
+        if rparen == -1:
+            return None
+        fields = content[rparen + 2 :].split()
+        # fields[0]=state, fields[1]=ppid, fields[2]=pgrp
+        if len(fields) >= 3:
+            return int(fields[2])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _read_proc_rss_mib(pgid_or_pid: int) -> float:
+    """Sum VmRSS in MiB across the entire process group (PGID) on Linux."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
         return 0.0
-    return 0.0
+
+    total_kb = 0
+    matched_any = False
+    try:
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            pgrp = _read_proc_pgid(pid)
+            if pgrp == pgid_or_pid:
+                matched_any = True
+                total_kb += _read_single_pid_rss_kb(pid)
+    except OSError:
+        pass
+
+    if not matched_any:
+        total_kb = _read_single_pid_rss_kb(pgid_or_pid)
+    return total_kb / 1024.0
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> None:
@@ -76,11 +115,11 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
-    except OSError:
+    except (ProcessLookupError, PermissionError, OSError):
         try:
             proc.kill()
-        except OSError:
-            pass
+        except (ProcessLookupError, OSError):
+            return
 
 
 def compute_sha256(path: Path) -> str:
@@ -120,11 +159,27 @@ def build_workspace_env(forge_dir: Path) -> dict[str, str]:
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["OMNIFORGE_WORKER"] = "1"
 
-    # Ensure omniforge root is importable in the worker subprocess
     pkg_parent = str(Path(__file__).resolve().parents[2])
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
     return env
+
+
+def _wrap_with_bwrap(cmd: list[str], forge_path: Path) -> list[str]:
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        raise FileNotFoundError("bubblewrap (bwrap) is not installed on this host")
+    return [
+        bwrap_bin,
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--bind", str(forge_path), str(forge_path),
+        "--unshare-net",
+        "--die-with-parent",
+        "--",
+        *cmd,
+    ]
 
 
 def run_cartridge_in_subprocess(
@@ -138,7 +193,8 @@ def run_cartridge_in_subprocess(
     python_executable: str | None = None,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     max_rss_mib: float = DEFAULT_MAX_RSS_MIB,
-    poll_interval_sec: float = 0.05,
+    poll_interval_sec: float = 0.02,
+    use_bwrap: bool = False,
 ) -> WorkerResult:
     """Execute a cartridge inside a fresh ephemeral headless subprocess."""
     forge_path = Path(forge_dir).resolve()
@@ -173,6 +229,9 @@ def run_cartridge_in_subprocess(
 
     py_exe = python_executable or sys.executable
     cmd = [py_exe, "-m", "omniforge_core.sandbox.worker", "--payload", str(payload_path)]
+    if use_bwrap:
+        cmd = _wrap_with_bwrap(cmd, forge_path)
+
     env = build_workspace_env(forge_path)
 
     t0 = time.monotonic()
@@ -300,7 +359,6 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ensure_blender_53(bpy_mod)
         disable_auto_run_scripts(bpy_mod)
 
-        # Start from an empty scene so foreign objects cannot leak into the step output
         bpy_mod.ops.wm.read_factory_settings(use_empty=True)
         disable_auto_run_scripts(bpy_mod)
         force_cpu_compositor(bpy_mod.context.scene)
@@ -332,7 +390,6 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
     if contract.output_socket in ("mesh", "collection"):
-        # Ensure default forge_role on objects inside owned collection
         for obj in owned_col.all_objects:
             if "forge_role" not in obj:
                 obj["forge_role"] = "render_primary"

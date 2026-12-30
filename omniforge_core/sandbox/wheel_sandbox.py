@@ -1,7 +1,8 @@
 """Isolated subprocess runner for heavy third-party Python wheels (trimesh, Pillow, scipy, etc.).
 
 Never imports bpy and never installs C-extensions into Blender's embedded Python.
-Enforces OMP_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, and workspace-scoped TMPDIR.
+Enforces OMP_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, workspace-scoped TMPDIR,
+PGID-wide VmRSS limits, and fail-closed SHA-256 verification when `expected_sha256` is supplied.
 """
 
 from __future__ import annotations
@@ -10,11 +11,12 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .worker import _kill_process_tree, _read_proc_rss_mib, build_workspace_env
+from .worker import _kill_process_tree, _read_proc_rss_mib, build_workspace_env, compute_sha256
 
 
 @dataclass(frozen=True)
@@ -33,11 +35,34 @@ def run_in_wheel_sandbox(
     forge_dir: str | Path,
     input_payload: dict[str, Any] | None = None,
     venv_python: str | Path | None = None,
+    expected_sha256: str | None = None,
     timeout_sec: float = 60.0,
     max_rss_mib: float = 1536.0,
 ) -> WheelSandboxResult:
     """Run a standalone Python script inside a wheel_sandbox venv subprocess."""
-    import time
+    resolved_script = Path(script_path).resolve()
+    if not resolved_script.is_file():
+        return WheelSandboxResult(
+            ok=False,
+            exit_code=-2,
+            stdout="",
+            stderr=f"SCRIPT_NOT_FOUND: {resolved_script}",
+            peak_rss_mib=0.0,
+        )
+
+    if expected_sha256 is not None:
+        actual_sha = compute_sha256(resolved_script)
+        if actual_sha.lower() != expected_sha256.strip().lower():
+            return WheelSandboxResult(
+                ok=False,
+                exit_code=-3,
+                stdout="",
+                stderr=(
+                    f"SHA256_MISMATCH for {resolved_script.name}: "
+                    f"expected={expected_sha256.strip().lower()} actual={actual_sha.lower()}"
+                ),
+                peak_rss_mib=0.0,
+            )
 
     forge_path = Path(forge_dir).resolve()
     env = build_workspace_env(forge_path)
@@ -48,7 +73,7 @@ def run_in_wheel_sandbox(
     env["OMNIFORGE_WHEEL_SANDBOX"] = "1"
 
     py_exe = str(venv_python) if venv_python else sys.executable
-    cmd = [py_exe, str(Path(script_path).resolve())]
+    cmd = [py_exe, str(resolved_script)]
 
     stdin_data = json.dumps(input_payload or {})
     t0 = time.monotonic()
@@ -83,7 +108,7 @@ def run_in_wheel_sandbox(
             killed_err = f"WHEEL_SANDBOX_OOM ({rss:.1f} MiB > {max_rss_mib:.1f} MiB)"
             _kill_process_tree(proc)
             break
-        time.sleep(0.05)
+        time.sleep(0.02)
 
     stdout_text, stderr_text = proc.communicate()
     if killed_err:

@@ -71,6 +71,8 @@ def merge_step_output(
         link=link,
         bpy_mod=bpy_mod,
     )
+    if getattr(bpy_mod.context, "view_layer", None) is not None:
+        bpy_mod.context.view_layer.update()
     purged = purge_orphans(bpy_mod=bpy_mod)
 
     return MergeResult(

@@ -12,6 +12,7 @@ from ..compat.compat_53 import (
     muted_file_output_nodes,
     purge_orphans,
 )
+from .checks import compute_object_world_aabb
 
 INSPECT_MODES = frozenset({"orbit_4view", "top_down", "hero_shot"})
 
@@ -33,19 +34,19 @@ def _compute_scene_bounds(objects: Iterable) -> tuple[tuple[float, float, float]
     found = False
 
     for obj in objects:
-        if obj.type != "MESH":
-            continue
         if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
             continue
+        aabb = compute_object_world_aabb(obj)
+        if aabb is None:
+            continue
         found = True
-        for corner in obj.bound_box:
-            wc = obj.matrix_world @ Vector(corner)
-            min_v.x = min(min_v.x, wc.x)
-            min_v.y = min(min_v.y, wc.y)
-            min_v.z = min(min_v.z, wc.z)
-            max_v.x = max(max_v.x, wc.x)
-            max_v.y = max(max_v.y, wc.y)
-            max_v.z = max(max_v.z, wc.z)
+        omin, omax = aabb
+        min_v.x = min(min_v.x, omin[0])
+        min_v.y = min(min_v.y, omin[1])
+        min_v.z = min(min_v.z, omin[2])
+        max_v.x = max(max_v.x, omax[0])
+        max_v.y = max(max_v.y, omax[1])
+        max_v.z = max(max_v.z, omax[2])
 
     if not found:
         return (0.0, 0.0, 0.0), 2.0
@@ -105,13 +106,7 @@ def render_inspect(
     target_collection=None,
     bpy_mod=None,
 ) -> RenderInspectResult:
-    """Render kernel-controlled inspection views of the active scene or collection.
-
-    Guarantees:
-    - All CompositorNodeOutputFile nodes are temporarily muted (mute = True).
-    - All objects with forge_role in ('collision_proxy', 'helper') are hidden from render.
-    - Kernel camera and temporary key light are cleaned up after rendering.
-    """
+    """Render kernel-controlled inspection views of the active scene or collection."""
     if bpy_mod is None:
         import bpy as bpy_mod  # type: ignore
 
@@ -131,16 +126,15 @@ def render_inspect(
     objs_scope = list(target_collection.all_objects) if target_collection is not None else list(scene.objects)
     center, radius = _compute_scene_bounds(objs_scope)
 
-    # Temporarily hide collision_proxy / helper objects
     hidden_prev: list[tuple[object, bool]] = []
     for obj in scene.objects:
         if obj.get("forge_role") in ("collision_proxy", "helper"):
             hidden_prev.append((obj, bool(obj.hide_render)))
             obj.hide_render = True
 
-    # Create temporary kernel camera + sun light
     cam_data = bpy_mod.data.cameras.new("__omniforge_inspect_cam")
     cam_data.lens = 45.0
+    cam_data.clip_end = max(1000.0, radius * 20.0)
     cam_obj = bpy_mod.data.objects.new("__omniforge_inspect_cam", cam_data)
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
@@ -176,7 +170,6 @@ def render_inspect(
                 bpy_mod.ops.render.render(write_still=True)
                 rendered_paths.append(img_path)
     finally:
-        # Restore state and clean up temporary kernel objects
         scene.camera = prev_cam
         scene.render.engine = prev_engine
         scene.render.filepath = prev_filepath

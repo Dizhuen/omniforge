@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+import logging
 
+__version__ = "0.2.5"
+
+_LOGGER = logging.getLogger(__name__)
 _CLEANUP_REGISTERED = False
 
 
@@ -13,8 +16,8 @@ def _on_blender_exit(*_args) -> None:
         from .compat.compat_53 import purge_orphans
 
         purge_orphans()
-    except Exception:
-        pass
+    except RuntimeError as exc:
+        _LOGGER.warning("OmniForge exit_pre orphans_purge skipped: %s", exc)
 
 
 def register() -> None:
