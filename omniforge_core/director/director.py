@@ -15,17 +15,21 @@ from ..assets.normalizer import normalize_and_pack_asset_blend
 from ..compat.compat_53 import purge_orphans, save_atomic_compressed_blend
 from ..kernel.asset_library import kitbash_collection_from_library
 from ..kernel.materials import deduplicate_materials
+from ..kernel.contracts import load_cartridge_contract
 from ..kernel.playbooks import STAGE_ORDER, build_default_playbook, load_all_playbooks
 from ..kernel.runner import ForgeRunner, StepSpec
 from ..kernel.stage_gate import StageGateMachine, export_assembled_scene_glb
 from ..qa.checks import SpatialQAConfig, check_mesh_or_collection
 from ..qa.contact_sheet import build_ab_comparison_sheet, build_contact_sheet
 from ..qa.render_inspect import FinalRenderProfile, apply_final_render_profile, render_inspect
-from ..qa.vlm_critic import VLMCriticFn
+from ..qa.vlm_critic import FileBackedVLMCritic, VLMCriticFn
 from .blueprint import (
     BOMAssetSpec,
     CameraSpec,
+    PlacementSpec,
     SceneBlueprint,
+    index_bom_tree,
+    iter_bom_post_order,
     load_blueprint,
     save_blueprint,
     validate_blueprint,
@@ -230,6 +234,67 @@ def _count_duplicate_material_suffixes(bpy_mod) -> list[str]:
     return [m.name for m in bpy_mod.data.materials if pat.search(m.name)]
 
 
+def compose_child_bom_instances(
+    parent_collection,
+    child_registry_entries: Mapping[str, Mapping[str, Any]],
+    child_placements: Sequence[PlacementSpec],
+    *,
+    bpy_mod=None,
+) -> list[Any]:
+    """Instantiate verified child BOM .blend collections in local coordinates inside parent_collection."""
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    created: list[Any] = []
+    for p in child_placements:
+        entry = child_registry_entries.get(p.archetype_id)
+        if not entry or entry.get("status") != "PASSED":
+            raise DirectorGateError(
+                f"Cannot compose child placement {p.instance_id!r}: child archetype {p.archetype_id!r} is not PASSED."
+            )
+        objs = kitbash_collection_from_library(
+            library_blend=entry["blend_path"],
+            asset_collection_name=entry["collection_name"],
+            target_collection=parent_collection,
+            location=p.location,
+            rotation_z_rad=math.radians(float(p.rotation_z_deg)),
+            scale=1.0,
+            instance_name=p.instance_id,
+            realize=False,
+            bpy_mod=bpy_mod,
+        )
+        for inst_obj in objs:
+            inst_obj.scale = (float(p.scale[0]), float(p.scale[1]), float(p.scale[2]))
+            inst_obj["bom_archetype_id"] = p.archetype_id
+            if p.ground_support:
+                inst_obj["forge_support"] = True
+            created.append(inst_obj)
+
+    deduplicate_materials(bpy_mod=bpy_mod)
+    return created
+
+
+def _count_evaluated_polygons(bpy_mod) -> int:
+    """Count total evaluated polygons across all renderable scene meshes including collection instances."""
+    if getattr(bpy_mod.context, "view_layer", None) is not None:
+        bpy_mod.context.view_layer.update()
+    depsgraph = bpy_mod.context.evaluated_depsgraph_get()
+    total_polys = 0
+    for inst in depsgraph.object_instances:
+        eval_obj = getattr(inst, "object", None)
+        if eval_obj is None or eval_obj.type != "MESH":
+            continue
+        if eval_obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+            continue
+        mesh = eval_obj.to_mesh()
+        if mesh is not None:
+            try:
+                total_polys += len(mesh.polygons)
+            finally:
+                eval_obj.to_mesh_clear()
+    return int(total_polys)
+
+
 class SceneDirector:
     """Hierarchical macro-orchestrator managing Blueprint -> Greybox -> BOM Factory -> Assembly -> Final Lookdev."""
 
@@ -247,6 +312,7 @@ class SceneDirector:
         self.state_path = self.director_dir / "director_state.json"
         self.blueprint_path = self.director_dir / "scene_blueprint.json"
         self.bom_registry_path = self.director_dir / "bom_registry.json"
+        self.vlm_history_ledger_path = self.director_dir / ".vlm_verdict_history.jsonl"
 
         self.phase_statuses: dict[str, str] = {p: "PENDING" for p in MACRO_PHASES}
         self.phase_notes: dict[str, str] = {}
@@ -304,6 +370,24 @@ class SceneDirector:
             self.blueprint = load_blueprint(self.blueprint_path)
         return self.blueprint
 
+    def make_file_vlm_critic(
+        self,
+        verdict_path_or_dir: str | Path | None = None,
+        *,
+        require_image_sha256: bool = True,
+    ) -> FileBackedVLMCritic:
+        target = Path(verdict_path_or_dir).resolve() if verdict_path_or_dir is not None else (self.director_dir / "vlm_verdicts")
+        return FileBackedVLMCritic(
+            target,
+            require_image_sha256=require_image_sha256,
+            history_ledger_path=self.vlm_history_ledger_path,
+        )
+
+    def get_bom_build_order(self) -> list[str]:
+        """Return deterministic bottom-up (post-order) archetype_id build order across the BOM tree."""
+        bp = self._ensure_blueprint_loaded()
+        return [spec.archetype_id for spec in iter_bom_post_order(bp.bom)]
+
     def status(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -335,8 +419,11 @@ class SceneDirector:
             img_path = Path(img_str)
             if not img_path.is_absolute():
                 img_path = (self.workspace_dir / img_str).resolve()
-            if img_path.is_file():
-                ref_hashes[str(img_str)] = _sha256_file(img_path)
+            if not img_path.is_file():
+                raise FileNotFoundError(
+                    f"StyleBible concept image not found: {img_str!r} (resolved: {img_path})"
+                )
+            ref_hashes[str(img_str)] = _sha256_file(img_path)
 
         updated_sb = replace(blueprint.style_bible, reference_sha256=ref_hashes)
         updated_bp = replace(blueprint, style_bible=updated_sb)
@@ -395,7 +482,7 @@ class SceneDirector:
         greybox_col = bpy_mod.data.collections.new("director::greybox")
         scene.collection.children.link(greybox_col)
 
-        bom_by_id: dict[str, BOMAssetSpec] = {b.archetype_id: b for b in bp.bom}
+        bom_by_id: dict[str, BOMAssetSpec] = index_bom_tree(bp.bom)
         tier_mats: dict[str, Any] = {}
         for tier_name, color in _TIER_COLORS.items():
             mat = bpy_mod.data.materials.new(name=f"GreyboxTier_{tier_name}")
@@ -498,6 +585,7 @@ class SceneDirector:
         stage_steps_by_stage: Mapping[str, Sequence[StepSpec]],
         *,
         run_clay_inspect: bool = True,
+        auto_compose_children: bool = True,
         vlm_critic: VLMCriticFn | None = None,
         render_engine: str = "BLENDER_WORKBENCH",
         resolution: tuple[int, int] = (256, 256),
@@ -510,10 +598,35 @@ class SceneDirector:
         self._require_phase_passed("GREYBOX", f"build_bom_asset({archetype_id})")
         bp = self._ensure_blueprint_loaded()
 
-        bom_map = {b.archetype_id: b for b in bp.bom}
+        bom_map = index_bom_tree(bp.bom)
         if archetype_id not in bom_map:
             raise KeyError(f"Unknown archetype_id {archetype_id!r}; known={sorted(bom_map)}")
         bom_item = bom_map[archetype_id]
+
+        # Hard bottom-up Sub-BOM gate: every direct and transitive child must be PASSED with verified SHA-256
+        descendants = iter_bom_post_order(bom_item.children)
+        child_assets: dict[str, str] = {}
+        child_registry_entries: dict[str, dict[str, Any]] = {}
+        for child_spec in descendants:
+            cid = child_spec.archetype_id
+            entry = self.bom_registry.get(cid)
+            if not entry or entry.get("status") != "PASSED":
+                raise DirectorGateError(
+                    f"Cannot build parent BOM archetype {archetype_id!r}: child archetype {cid!r} is not PASSED in bom_registry.json."
+                )
+            bpath = Path(entry["blend_path"])
+            if not bpath.is_file():
+                raise DirectorGateError(
+                    f"Cannot build parent BOM archetype {archetype_id!r}: child .blend missing for {cid!r}: {bpath}"
+                )
+            actual_sha = _sha256_file(bpath)
+            if actual_sha != entry.get("sha256"):
+                raise DirectorGateError(
+                    f"Cannot build parent BOM archetype {archetype_id!r}: SHA-256 mismatch for child {cid!r} "
+                    f"(expected {entry.get('sha256')}, got {actual_sha})."
+                )
+            child_assets[cid] = str(bpath)
+            child_registry_entries[cid] = entry
 
         if bpy_mod is None:
             import bpy as bpy_mod  # type: ignore
@@ -532,11 +645,24 @@ class SceneDirector:
         )
         machine = StageGateMachine(sub_forge, playbook=playbook)
 
+        serialized_child_placements = [p.to_dict() for p in bom_item.child_placements]
         stage_summaries: list[dict[str, Any]] = []
         for stage_name in STAGE_ORDER:
-            steps = list(stage_steps_by_stage.get(stage_name, ()))
-            if not steps:
+            raw_steps = list(stage_steps_by_stage.get(stage_name, ()))
+            if not raw_steps:
                 continue
+            steps: list[StepSpec] = []
+            for st in raw_steps:
+                if child_assets or serialized_child_placements:
+                    contract = load_cartridge_contract(st.cartridge_dir)
+                    merged_params = dict(st.params)
+                    if "child_assets" in contract.inputs and "child_assets" not in merged_params:
+                        merged_params["child_assets"] = dict(child_assets)
+                    if "child_placements" in contract.inputs and "child_placements" not in merged_params:
+                        merged_params["child_placements"] = list(serialized_child_placements)
+                    steps.append(replace(st, params=merged_params))
+                else:
+                    steps.append(st)
             rec = machine.run_stage(
                 stage_name,
                 steps,
@@ -572,9 +698,69 @@ class SceneDirector:
                     "stages": stage_summaries,
                 }
 
+        # Auto-compose verified child BOM instances into parent scene if child_placements are declared
+        composed_child_instances: list[str] = []
+        if auto_compose_children and bom_item.child_placements:
+            sub_col = bpy_mod.data.collections.new(f"director::sub_bom::{archetype_id}")
+            bpy_mod.context.scene.collection.children.link(sub_col)
+            composed_objs = compose_child_bom_instances(
+                sub_col,
+                child_registry_entries,
+                bom_item.child_placements,
+                bpy_mod=bpy_mod,
+            )
+            composed_child_instances = [o.name for o in composed_objs]
+            if getattr(bpy_mod.context, "view_layer", None) is not None:
+                bpy_mod.context.view_layer.update()
+
+        # Evaluated polygon count gate (includes collection instances via depsgraph)
+        poly_count = _count_evaluated_polygons(bpy_mod)
+        if bom_item.min_poly_count > 0 and poly_count < bom_item.min_poly_count:
+            reason = (
+                f"Poly count gate failed for {archetype_id}: evaluated polygons={poly_count} "
+                f"< min_poly_count={bom_item.min_poly_count}"
+            )
+            self.bom_registry[archetype_id] = {
+                "archetype_id": archetype_id,
+                "status": "FAILED",
+                "reason": reason,
+                "poly_count": poly_count,
+                "min_poly_count": bom_item.min_poly_count,
+                "sub_workspace": str(sub_ws),
+            }
+            self._persist_bom_registry()
+            return {
+                "ok": False,
+                "archetype_id": archetype_id,
+                "status": "FAILED",
+                "reason": reason,
+                "poly_count": poly_count,
+                "min_poly_count": bom_item.min_poly_count,
+            }
+
+        # Optional Macro Crops inspection (mandatory when require_macro_inspect=True)
+        macro_images: list[str] = []
+        macro_sheet_path: str | None = None
+        macro_sheet_file: Path | None = None
+        if bom_item.require_macro_inspect:
+            macro_res = render_inspect(
+                sub_ws / "renders" / "macro",
+                mode="macro_crops",
+                engine=render_engine,
+                resolution=resolution,
+                samples=samples,
+                save_contact_sheet=True,
+                bpy_mod=bpy_mod,
+            )
+            macro_images = [str(p) for p in macro_res.image_paths]
+            if macro_res.contact_sheet_path is not None:
+                macro_sheet_file = macro_res.contact_sheet_path
+                macro_sheet_path = str(macro_res.contact_sheet_path)
+
         # Optional Clay 4-view inspection (+ Reference|Clay A/B sheet when reference_image exists)
         clay_images: list[str] = []
         ab_sheet_path: str | None = None
+        critic_checked = False
         if run_clay_inspect:
             clay_res = render_inspect(
                 sub_ws / "renders" / "clay",
@@ -598,10 +784,14 @@ class SceneDirector:
                     )
                     ab_sheet_path = str(ab_out)
                     if vlm_critic is not None:
+                        critic_checked = True
+                        critic_imgs = [ab_out]
+                        if macro_sheet_file is not None:
+                            critic_imgs.append(macro_sheet_file)
                         verdict = vlm_critic(
                             f"bom_clay_{archetype_id}",
-                            [ab_out],
-                            f"Compare reference image vs clay render for BOM archetype {archetype_id}",
+                            critic_imgs,
+                            f"Compare reference image vs clay/macro render for BOM archetype {archetype_id}",
                         )
                         if not verdict.passed:
                             self.bom_registry[archetype_id] = {
@@ -610,6 +800,7 @@ class SceneDirector:
                                 "reason": f"Clay VLM critic failed: {verdict.summary}",
                                 "sub_workspace": str(sub_ws),
                                 "ab_sheet_path": ab_sheet_path,
+                                "macro_sheet_path": macro_sheet_path,
                             }
                             self._persist_bom_registry()
                             return {
@@ -618,7 +809,33 @@ class SceneDirector:
                                 "status": "FAILED",
                                 "reason": verdict.summary,
                                 "ab_sheet_path": ab_sheet_path,
+                                "macro_sheet_path": macro_sheet_path,
                             }
+
+        if bom_item.require_macro_inspect and not critic_checked and vlm_critic is not None:
+            macro_critic_imgs = [macro_sheet_file] if macro_sheet_file is not None else [Path(p) for p in macro_images]
+            if macro_critic_imgs:
+                verdict = vlm_critic(
+                    f"bom_macro_{archetype_id}",
+                    macro_critic_imgs,
+                    f"Inspect macro detail crops for BOM archetype {archetype_id}",
+                )
+                if not verdict.passed:
+                    self.bom_registry[archetype_id] = {
+                        "archetype_id": archetype_id,
+                        "status": "FAILED",
+                        "reason": f"Macro VLM critic failed: {verdict.summary}",
+                        "sub_workspace": str(sub_ws),
+                        "macro_sheet_path": macro_sheet_path,
+                    }
+                    self._persist_bom_registry()
+                    return {
+                        "ok": False,
+                        "archetype_id": archetype_id,
+                        "status": "FAILED",
+                        "reason": verdict.summary,
+                        "macro_sheet_path": macro_sheet_path,
+                    }
 
         # Save raw built asset, then normalize & pack cleanly into asset::<archetype_id>
         raw_blend = save_atomic_compressed_blend(sub_ws / "raw_asset.blend", bpy_mod=bpy_mod)
@@ -680,15 +897,20 @@ class SceneDirector:
             "target_size_xyz": [float(v) for v in target_xyz],
             "size_warnings": size_warnings,
             "image_count": norm_info["image_count"],
+            "poly_count": poly_count,
+            "min_poly_count": bom_item.min_poly_count,
             "clay_images": clay_images,
+            "macro_images": macro_images,
+            "macro_sheet_path": macro_sheet_path,
             "ab_sheet_path": ab_sheet_path,
+            "composed_child_instances": composed_child_instances,
             "sub_workspace": str(sub_ws),
             "stages": stage_summaries,
         }
         self.bom_registry[archetype_id] = entry
         self._persist_bom_registry()
 
-        needed_archetypes = {p.archetype_id for p in bp.placements}
+        needed_archetypes = set(self.get_bom_build_order())
         if needed_archetypes and all(
             self.bom_registry.get(aid, {}).get("status") == "PASSED" for aid in needed_archetypes
         ):
@@ -819,6 +1041,7 @@ class SceneDirector:
         lookdev_steps: Sequence[StepSpec] | None = None,
         vlm_critic: VLMCriticFn | None = None,
         final_render_profile: FinalRenderProfile | None = None,
+        final_spatial_qa: SpatialQAConfig | None = None,
         bake_procedural_pbr: bool = False,
         render_engine: str = "BLENDER_WORKBENCH",
         resolution: tuple[int, int] = (384, 384),
@@ -857,31 +1080,92 @@ class SceneDirector:
             ld_forge = self.director_dir / ".forge_lookdev"
             ld_forge.mkdir(parents=True, exist_ok=True)
             runner = ForgeRunner(forge_dir=ld_forge, python_executable=sys.executable, max_attempts=2)
-            for step in lookdev_steps:
-                sres = runner.run_step(step, bpy_mod=bpy_mod)
-                if not sres.ok:
+            reports = runner.run_dag(
+                list(lookdev_steps),
+                bpy_mod=bpy_mod,
+                stage_name="final_lookdev",
+                emit_approval_gate=False,
+            )
+            for rep in reports:
+                if not rep.ok:
                     self.phase_statuses["FINAL_LOOKDEV"] = "FAILED"
-                    self.phase_notes["FINAL_LOOKDEV"] = f"Lookdev step {step.step_id} failed: {sres.reason}"
+                    self.phase_notes["FINAL_LOOKDEV"] = f"Lookdev step {rep.step_id} failed: {rep.error}"
                     self._persist_state()
                     return {
                         "ok": False,
                         "phase": "FINAL_LOOKDEV",
                         "status": "FAILED",
-                        "reason": sres.reason,
+                        "reason": rep.error,
                     }
 
+        # Deduplicate materials after lookdev_steps (prevents .001 duplicates in final.blend & final.glb)
+        dedup_stats = deduplicate_materials(bpy_mod=bpy_mod)
+        dup_suffixes = _count_duplicate_material_suffixes(bpy_mod)
+
+        if getattr(bpy_mod.context, "view_layer", None) is not None:
+            bpy_mod.context.view_layer.update()
+
         scene = bpy_mod.context.scene
+        sqa = final_spatial_qa or SpatialQAConfig(
+            check_overlap=True,
+            check_internal_overlap=True,
+            check_grounding=True,
+            check_materials=True,
+            overlap_epsilon=0.015,
+            ground_tolerance=0.05,
+        )
+        qa_res = check_mesh_or_collection(scene.collection, socket="collection", spatial_qa=sqa)
+        qa_report_path = _atomic_write_json(
+            self.director_dir / "final_qa_report.json",
+            {
+                "schema_version": "1.0",
+                "passed": bool(qa_res.passed),
+                "errors": list(qa_res.errors),
+                "warnings": list(qa_res.warnings),
+                "defects": list(qa_res.metrics.get("defects", [])),
+                "metrics": {
+                    "object_count": qa_res.metrics.get("object_count", 0),
+                    "mesh_count": qa_res.metrics.get("mesh_count", 0),
+                    "instance_count": qa_res.metrics.get("instance_count", 0),
+                    "total_verts": qa_res.metrics.get("total_verts", 0),
+                    "total_polys": qa_res.metrics.get("total_polys", 0),
+                },
+                "material_dedup": dedup_stats,
+                "duplicate_material_suffixes": dup_suffixes,
+                "updated_at": time.time(),
+            },
+        )
+        if not qa_res.passed:
+            self.phase_statuses["FINAL_LOOKDEV"] = "FAILED"
+            self.phase_notes["FINAL_LOOKDEV"] = "; ".join(qa_res.errors)
+            self._persist_state()
+            return {
+                "ok": False,
+                "phase": "FINAL_LOOKDEV",
+                "status": "FAILED",
+                "errors": list(qa_res.errors),
+                "warnings": list(qa_res.warnings),
+                "final_qa_report": str(qa_report_path),
+                "material_dedup": dedup_stats,
+                "duplicate_material_suffixes": dup_suffixes,
+            }
+
         hero_cams = [
             obj for obj in scene.objects if obj.type == "CAMERA" and bool(obj.get("is_hero_camera", True))
         ] or [obj for obj in scene.objects if obj.type == "CAMERA"]
 
+        effective_resolution = (
+            tuple(int(c) for c in final_render_profile.resolution)
+            if final_render_profile is not None
+            else tuple(int(c) for c in resolution)
+        )
         render_dir = self.director_dir / "renders" / "final"
         hero_imgs = _render_cameras(
             bpy_mod,
             hero_cams,
             render_dir,
             engine=render_engine,
-            resolution=resolution,
+            resolution=(effective_resolution[0], effective_resolution[1]),
             samples=samples,
             prefix="final",
         )
@@ -967,4 +1251,8 @@ class SceneDirector:
             "image_paths": [str(p) for p in hero_imgs],
             "device_info": device_info,
             "verdict_summary": verdict_summary,
+            "final_qa_report": str(qa_report_path),
+            "material_dedup": dedup_stats,
+            "duplicate_material_suffixes": dup_suffixes,
+            "render_resolution": [effective_resolution[0], effective_resolution[1]],
         }

@@ -201,6 +201,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["workspace"],
         },
     },
+    {
+        "name": "omniforge_director_bom_order",
+        "description": "Return deterministic bottom-up (post-order) BOM build order for the registered SceneBlueprint.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "repo_root": {"type": "string"},
+            },
+            "required": ["workspace"],
+        },
+    },
 ]
 
 
@@ -293,6 +305,11 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         )
     if name == "omniforge_director_status":
         return cli.cmd_director_status(
+            workspace=arguments["workspace"],
+            repo_root=arguments.get("repo_root"),
+        )
+    if name == "omniforge_director_bom_order":
+        return cli.cmd_director_bom_order(
             workspace=arguments["workspace"],
             repo_root=arguments.get("repo_root"),
         )

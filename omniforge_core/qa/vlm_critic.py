@@ -468,12 +468,69 @@ def write_vlm_verdict_file(
     return target, parsed
 
 
-class FileBackedVLMCritic:
-    """Adapter allowing an external orchestrator agent to supply a VLM verdict via JSON file."""
+def _canonicalize_verdict_text(text: str) -> str:
+    return " ".join(str(text).strip().lower().split())
 
-    def __init__(self, verdict_path_or_dir: str | Path, *, require_image_sha256: bool = False):
+
+def _hash_verdict_issues(issues: Sequence[CritiqueIssue]) -> str:
+    norm = [
+        {
+            "category": _canonicalize_verdict_text(i.category),
+            "severity": _canonicalize_verdict_text(i.severity),
+            "description": _canonicalize_verdict_text(i.description),
+            "suggested_fix": _canonicalize_verdict_text(i.suggested_fix),
+        }
+        for i in issues
+    ]
+    return hashlib.sha256(json.dumps(norm, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _hash_verdict_summary(summary: str) -> str:
+    return hashlib.sha256(_canonicalize_verdict_text(summary).encode("utf-8")).hexdigest()
+
+
+class FileBackedVLMCritic:
+    """Adapter allowing an external orchestrator agent to supply a VLM verdict via JSON file,
+    with fail-closed anti-recycled verdict ledger enforcement."""
+
+    def __init__(
+        self,
+        verdict_path_or_dir: str | Path,
+        *,
+        require_image_sha256: bool = False,
+        history_ledger_path: str | Path | None = None,
+    ):
         self.path = Path(verdict_path_or_dir).resolve()
         self.require_image_sha256 = bool(require_image_sha256)
+        if history_ledger_path is not None:
+            self.history_ledger_path = Path(history_ledger_path).resolve()
+        else:
+            base_dir = self.path if (self.path.is_dir() or self.path.suffix.lower() != ".json") else self.path.parent
+            self.history_ledger_path = (base_dir / ".vlm_verdict_history.jsonl").resolve()
+
+    def _read_history_ledger(self) -> list[dict[str, Any]]:
+        if not self.history_ledger_path.is_file():
+            return []
+        entries: list[dict[str, Any]] = []
+        for raw_line in self.history_ledger_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                entries.append(rec)
+        return entries
+
+    def _append_history_ledger_atomic(self, entry: dict[str, Any], existing_entries: list[dict[str, Any]]) -> None:
+        self.history_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(e, sort_keys=True, ensure_ascii=False) for e in existing_entries]
+        lines.append(json.dumps(entry, sort_keys=True, ensure_ascii=False))
+        tmp = self.history_ledger_path.parent / f".{self.history_ledger_path.name}.tmp"
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(self.history_ledger_path)
 
     def __call__(
         self,
@@ -502,9 +559,10 @@ class FileBackedVLMCritic:
         except json.JSONDecodeError:
             return parse_vlm_verdict_json(raw_text, image_paths=image_paths)
 
+        provided_sha = ""
+        actual_sha = compute_images_sha256(image_paths)
         if isinstance(raw_obj, dict) and (self.require_image_sha256 or "image_sha256" in raw_obj):
             provided_sha = str(raw_obj.get("image_sha256", "")).strip().lower()
-            actual_sha = compute_images_sha256(image_paths)
             indiv_shas = {
                 hashlib.sha256(Path(p).read_bytes()).hexdigest()
                 for p in image_paths
@@ -531,7 +589,85 @@ class FileBackedVLMCritic:
                     ),
                     image_paths=tuple(str(p) for p in image_paths),
                 )
-        return parse_vlm_verdict_json(raw_text, image_paths=image_paths)
+
+        verdict = parse_vlm_verdict_json(raw_text, image_paths=image_paths)
+        if any(i.category in ("vlm_parse_error", "vlm_schema_error") for i in verdict.issues):
+            return verdict
+
+        effective_sha = provided_sha or actual_sha
+        has_issues = len(verdict.issues) > 0
+        issues_hash = _hash_verdict_issues(verdict.issues)
+        summary_hash = _hash_verdict_summary(verdict.summary)
+        summary_norm = _canonicalize_verdict_text(verdict.summary)
+
+        history = self._read_history_ledger()
+        same_sha_already_recorded = False
+        for prev in history:
+            prev_sha = str(prev.get("image_sha256", "")).strip().lower()
+            if not prev_sha:
+                continue
+            if prev_sha == effective_sha:
+                same_sha_already_recorded = True
+                continue
+            if has_issues:
+                if bool(prev.get("has_issues", False)) and prev.get("issues_hash") == issues_hash:
+                    return VLMCritiqueVerdict(
+                        passed=False,
+                        severity="critical",
+                        summary=(
+                            f"RECYCLED_VERDICT_DETECTED for {step_id}: issues list matches previous verdict "
+                            f"from different render image_sha256={prev_sha}"
+                        ),
+                        issues=(
+                            CritiqueIssue(
+                                category="RECYCLED_VERDICT_DETECTED",
+                                severity="critical",
+                                description=(
+                                    f"Recycled verdict issues detected (current image_sha256={effective_sha}, "
+                                    f"conflicting image_sha256={prev_sha})."
+                                ),
+                                suggested_fix="Visually inspect the new render and author a fresh verdict describing the current image.",
+                            ),
+                        ),
+                        image_paths=tuple(str(p) for p in image_paths),
+                    )
+            else:
+                if summary_norm and prev.get("summary_hash") == summary_hash:
+                    return VLMCritiqueVerdict(
+                        passed=False,
+                        severity="critical",
+                        summary=(
+                            f"RECYCLED_VERDICT_DETECTED for {step_id}: summary verbatim-matches previous verdict "
+                            f"from different render image_sha256={prev_sha}"
+                        ),
+                        issues=(
+                            CritiqueIssue(
+                                category="RECYCLED_VERDICT_DETECTED",
+                                severity="critical",
+                                description=(
+                                    f"Recycled verdict summary detected (current image_sha256={effective_sha}, "
+                                    f"conflicting image_sha256={prev_sha})."
+                                ),
+                                suggested_fix="Visually inspect the new render and author a unique verdict summary for the current image.",
+                            ),
+                        ),
+                        image_paths=tuple(str(p) for p in image_paths),
+                    )
+
+        if not same_sha_already_recorded:
+            self._append_history_ledger_atomic(
+                {
+                    "step_id": step_id,
+                    "image_sha256": effective_sha,
+                    "has_issues": has_issues,
+                    "issues_hash": issues_hash,
+                    "summary_hash": summary_hash,
+                    "recorded_at": time.time(),
+                },
+                history,
+            )
+
+        return verdict
 
 
 def _decode_png_stats(path: Path) -> dict[str, float]:

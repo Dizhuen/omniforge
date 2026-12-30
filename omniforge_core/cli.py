@@ -644,7 +644,11 @@ def cmd_director_greybox(
         if vlm_verdict_path is not None
         else (director.director_dir / "vlm_verdicts")
     )
-    critic = FileBackedVLMCritic(verdict_target, require_image_sha256=True)
+    critic = FileBackedVLMCritic(
+        verdict_target,
+        require_image_sha256=True,
+        history_ledger_path=director.vlm_history_ledger_path,
+    )
 
     return director.build_greybox(
         vlm_critic=critic,
@@ -664,6 +668,24 @@ def cmd_director_status(
 
     director = SceneDirector(workspace, repo_root=repo_root, resume=True)
     return director.status()
+
+
+def cmd_director_bom_order(
+    workspace: str | Path,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return deterministic bottom-up (post-order) BOM build order for the registered blueprint."""
+    from .director import SceneDirector
+
+    director = SceneDirector(workspace, repo_root=repo_root, resume=True)
+    order = director.get_bom_build_order()
+    return {
+        "ok": True,
+        "workspace_dir": str(director.workspace_dir),
+        "bom_build_order": order,
+        "count": len(order),
+    }
 
 
 def cmd_build_extension(
@@ -770,6 +792,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dstat.add_argument("--workspace", required=True)
     p_dstat.add_argument("--repo-root", default=None)
 
+    p_dbom = sub.add_parser("director-bom-order", help="Return bottom-up post-order BOM build order")
+    p_dbom.add_argument("--workspace", required=True)
+    p_dbom.add_argument("--repo-root", default=None)
+
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
     p_ext.add_argument("--repo-root", default=None)
@@ -871,6 +897,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "director-status":
             res = cmd_director_status(args.workspace, repo_root=args.repo_root)
+        elif args.command == "director-bom-order":
+            res = cmd_director_bom_order(args.workspace, repo_root=args.repo_root)
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
         else:

@@ -481,6 +481,50 @@ def _dilate_foreground_rgb(rgb: np.ndarray, opaque_mask: np.ndarray, passes: int
     return fg_rgb
 
 
+def _erode_alpha_3x3(alpha: np.ndarray, passes: int = 1) -> np.ndarray:
+    """Perform 3x3 morphological minimum erosion on a float32 alpha mask (edge-clamped)."""
+    out = alpha.astype(np.float32, copy=True)
+    h, w = out.shape
+    for _ in range(max(0, int(passes))):
+        padded = np.pad(out, 1, mode="edge")
+        eroded = padded[1 : 1 + h, 1 : 1 + w].copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                eroded = np.minimum(eroded, padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w])
+        out = eroded
+    return out
+
+
+def _detect_chroma_key_mode(bg_rgb: np.ndarray) -> tuple[str | None, float]:
+    """Detect magenta, green, or blue chroma-key background and its dominant chroma strength."""
+    r, g, b = float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2])
+    sat = max(r, g, b) - min(r, g, b)
+    if sat < 0.45:
+        return None, 0.0
+    magenta_strength = min(r, b) - g
+    if magenta_strength >= 0.35 and r > 0.55 and b > 0.55:
+        return "magenta", magenta_strength
+    green_strength = g - max(r, b)
+    if green_strength >= 0.35 and g > 0.55:
+        return "green", green_strength
+    blue_strength = b - max(r, g)
+    if blue_strength >= 0.35 and b > 0.55:
+        return "blue", blue_strength
+    return None, 0.0
+
+
+def _compute_chroma_spill(rgb: np.ndarray, mode: str) -> np.ndarray:
+    if mode == "magenta":
+        return np.maximum(0.0, np.minimum(rgb[:, :, 0], rgb[:, :, 2]) - rgb[:, :, 1]).astype(np.float32)
+    if mode == "green":
+        return np.maximum(0.0, rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2])).astype(np.float32)
+    if mode == "blue":
+        return np.maximum(0.0, rgb[:, :, 2] - np.maximum(rgb[:, :, 0], rgb[:, :, 1])).astype(np.float32)
+    return np.zeros(rgb.shape[:2], dtype=np.float32)
+
+
 def extract_alpha_cutout(
     image_path: str | Path,
     output_png_path: str | Path,
@@ -489,8 +533,9 @@ def extract_alpha_cutout(
     threshold: float = 0.14,
     feather: float = 0.05,
     despill: bool = True,
+    alpha_erode_px: int = 1,
 ) -> dict[str, Any]:
-    """Extract a clean RGBA alpha cutout for foliage cards or signs with optional edge despill."""
+    """Extract a clean RGBA alpha cutout for foliage cards or signs with morphological erosion and chroma despill."""
     src = Path(image_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Source image for alpha cutout not found: {src}")
@@ -526,8 +571,25 @@ def extract_alpha_cutout(
     alpha[dist <= lo] = 0.0
     alpha[dist >= hi] = 1.0
 
+    chroma_mode, chroma_strength = _detect_chroma_key_mode(detected_bg)
+    spill = _compute_chroma_spill(rgb, chroma_mode) if chroma_mode is not None else None
+    if chroma_mode is not None and spill is not None and chroma_strength > 1e-6:
+        # Suppress alpha on heavily chroma-contaminated transition/noisy pixels (e.g. JPEG/AI blurred chroma edge)
+        spill_norm = spill / chroma_strength
+        chroma_keep = np.clip((0.50 - spill_norm) / 0.30, 0.0, 1.0)
+        chroma_alpha = (chroma_keep * chroma_keep * (3.0 - 2.0 * chroma_keep)).astype(np.float32)
+        alpha = np.minimum(alpha, chroma_alpha)
+
+    effective_erode_px = int(alpha_erode_px) if (chroma_mode is not None or int(alpha_erode_px) > 1) else 0
+    if effective_erode_px > 0:
+        alpha = _erode_alpha_3x3(alpha, passes=effective_erode_px)
+
     if despill:
         core_mask = alpha >= 0.98
+        if spill is not None:
+            clean_core = core_mask & (spill <= 0.05)
+            if np.any(clean_core):
+                core_mask = clean_core
         if not np.any(core_mask):
             core_mask = alpha >= 0.95
         if np.any(core_mask):
@@ -551,9 +613,27 @@ def extract_alpha_cutout(
                 else:
                     break
 
-            dilated_fg = _dilate_foreground_rgb(rgb, seed_mask, passes=14)
+            dilated_fg = _dilate_foreground_rgb(rgb, seed_mask, passes=16)
             replace_mask = alpha < 0.98
+            if spill is not None:
+                replace_mask = replace_mask | (spill > 0.05)
             rgb[replace_mask] = np.clip(dilated_fg[replace_mask], 0.0, 1.0)
+
+            # Secondary channel-level chroma despill on any remaining border spill
+            if chroma_mode is not None:
+                post_spill = _compute_chroma_spill(rgb, chroma_mode)
+                spilled_px = post_spill > 0.02
+                if np.any(spilled_px):
+                    if chroma_mode == "magenta":
+                        g_ref = rgb[spilled_px, 1]
+                        rgb[spilled_px, 0] = np.minimum(rgb[spilled_px, 0], g_ref)
+                        rgb[spilled_px, 2] = np.minimum(rgb[spilled_px, 2], g_ref)
+                    elif chroma_mode == "green":
+                        rb_max = np.maximum(rgb[spilled_px, 0], rgb[spilled_px, 2])
+                        rgb[spilled_px, 1] = np.minimum(rgb[spilled_px, 1], rb_max)
+                    elif chroma_mode == "blue":
+                        rg_max = np.maximum(rgb[spilled_px, 0], rgb[spilled_px, 1])
+                        rgb[spilled_px, 2] = np.minimum(rgb[spilled_px, 2], rg_max)
 
     out_rgba = np.concatenate([rgb, alpha[:, :, None]], axis=-1).astype(np.float32)
     out_path = write_png_rgba(output_png_path, out_rgba)
@@ -567,5 +647,7 @@ def extract_alpha_cutout(
         "opaque_ratio": round(opaque_ratio, 6),
         "transparent_ratio": round(transparent_ratio, 6),
         "detected_bg_rgb": [round(float(c), 4) for c in detected_bg],
+        "chroma_key_mode": chroma_mode,
+        "alpha_erode_px": int(effective_erode_px),
         "sha256": _sha256_file(out_path),
     }

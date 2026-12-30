@@ -506,6 +506,7 @@ def check_mesh_or_collection(
             o for o in objects
             if o.name in world_aabbs
             and not bool(o.get("forge_ground", False))
+            and not bool(o.get("forge_support", False))
             and not bool(o.get("forge_ignore_overlap", False))
         ]
 

@@ -6,9 +6,10 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 VALID_ASSET_TIERS = frozenset({"hero", "midground", "background"})
+MAX_BOM_DEPTH = 4
 
 
 def _check_positive_tuple(values: tuple[float, ...], name: str, expected_len: int) -> None:
@@ -100,56 +101,6 @@ class CameraSpec:
 
 
 @dataclass(frozen=True)
-class BOMAssetSpec:
-    archetype_id: str
-    name: str
-    tier: str
-    target_size_xyz: tuple[float, float, float]
-    playbook_id: str = "hero_prop"
-    reference_image: str | None = None
-    notes: str = ""
-
-    def __post_init__(self) -> None:
-        if not str(self.archetype_id).strip():
-            raise ValueError("BOMAssetSpec.archetype_id must be non-empty")
-        if not str(self.name).strip():
-            raise ValueError(f"BOMAssetSpec({self.archetype_id}).name must be non-empty")
-        if self.tier not in VALID_ASSET_TIERS:
-            raise ValueError(
-                f"BOMAssetSpec({self.archetype_id}).tier must be one of {sorted(VALID_ASSET_TIERS)}, "
-                f"got {self.tier!r}"
-            )
-        _check_positive_tuple(self.target_size_xyz, f"BOMAssetSpec({self.archetype_id}).target_size_xyz", 3)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "archetype_id": self.archetype_id,
-            "name": self.name,
-            "tier": self.tier,
-            "target_size_xyz": [float(c) for c in self.target_size_xyz],
-            "playbook_id": self.playbook_id,
-            "reference_image": self.reference_image,
-            "notes": self.notes,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> BOMAssetSpec:
-        if not isinstance(data, dict):
-            raise ValueError("BOMAssetSpec entry must be a dict")
-        sz = tuple(float(c) for c in data["target_size_xyz"])
-        ref = data.get("reference_image")
-        return cls(
-            archetype_id=str(data["archetype_id"]),
-            name=str(data["name"]),
-            tier=str(data["tier"]),
-            target_size_xyz=sz,  # type: ignore[arg-type]
-            playbook_id=str(data.get("playbook_id", "hero_prop")),
-            reference_image=str(ref) if ref is not None else None,
-            notes=str(data.get("notes", "")),
-        )
-
-
-@dataclass(frozen=True)
 class PlacementSpec:
     instance_id: str
     archetype_id: str
@@ -197,6 +148,116 @@ class PlacementSpec:
 
 
 @dataclass(frozen=True)
+class BOMAssetSpec:
+    archetype_id: str
+    name: str
+    tier: str
+    target_size_xyz: tuple[float, float, float]
+    playbook_id: str = "hero_prop"
+    reference_image: str | None = None
+    notes: str = ""
+    children: tuple[BOMAssetSpec, ...] = ()
+    child_placements: tuple[PlacementSpec, ...] = ()
+    min_poly_count: int = 0
+    require_macro_inspect: bool = False
+
+    def __post_init__(self) -> None:
+        if not str(self.archetype_id).strip():
+            raise ValueError("BOMAssetSpec.archetype_id must be non-empty")
+        if not str(self.name).strip():
+            raise ValueError(f"BOMAssetSpec({self.archetype_id}).name must be non-empty")
+        if self.tier not in VALID_ASSET_TIERS:
+            raise ValueError(
+                f"BOMAssetSpec({self.archetype_id}).tier must be one of {sorted(VALID_ASSET_TIERS)}, "
+                f"got {self.tier!r}"
+            )
+        _check_positive_tuple(self.target_size_xyz, f"BOMAssetSpec({self.archetype_id}).target_size_xyz", 3)
+        if isinstance(self.min_poly_count, bool) or not isinstance(self.min_poly_count, int) or self.min_poly_count < 0:
+            raise ValueError(
+                f"BOMAssetSpec({self.archetype_id}).min_poly_count must be an int >= 0, got {self.min_poly_count!r}"
+            )
+        if not isinstance(self.children, tuple):
+            object.__setattr__(self, "children", tuple(self.children))
+        if not isinstance(self.child_placements, tuple):
+            object.__setattr__(self, "child_placements", tuple(self.child_placements))
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "archetype_id": self.archetype_id,
+            "name": self.name,
+            "tier": self.tier,
+            "target_size_xyz": [float(c) for c in self.target_size_xyz],
+            "playbook_id": self.playbook_id,
+            "reference_image": self.reference_image,
+            "notes": self.notes,
+            "min_poly_count": int(self.min_poly_count),
+            "require_macro_inspect": bool(self.require_macro_inspect),
+            "children": [c.to_dict() for c in self.children],
+            "child_placements": [p.to_dict() for p in self.child_placements],
+        }
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BOMAssetSpec:
+        if not isinstance(data, dict):
+            raise ValueError("BOMAssetSpec entry must be a dict")
+        sz = tuple(float(c) for c in data["target_size_xyz"])
+        ref = data.get("reference_image")
+        children_raw = data.get("children", ())
+        if not isinstance(children_raw, (list, tuple)):
+            raise ValueError(f"BOMAssetSpec({data.get('archetype_id')}).children must be a list")
+        cp_raw = data.get("child_placements", ())
+        if not isinstance(cp_raw, (list, tuple)):
+            raise ValueError(f"BOMAssetSpec({data.get('archetype_id')}).child_placements must be a list")
+        min_poly_raw = data.get("min_poly_count", 0)
+        if isinstance(min_poly_raw, bool) or not isinstance(min_poly_raw, int):
+            raise ValueError(f"BOMAssetSpec({data.get('archetype_id')}).min_poly_count must be an int")
+        return cls(
+            archetype_id=str(data["archetype_id"]),
+            name=str(data["name"]),
+            tier=str(data["tier"]),
+            target_size_xyz=sz,  # type: ignore[arg-type]
+            playbook_id=str(data.get("playbook_id", "hero_prop")),
+            reference_image=str(ref) if ref is not None else None,
+            notes=str(data.get("notes", "")),
+            children=tuple(cls.from_dict(c) for c in children_raw),
+            child_placements=tuple(PlacementSpec.from_dict(p) for p in cp_raw),
+            min_poly_count=int(min_poly_raw),
+            require_macro_inspect=bool(data.get("require_macro_inspect", False)),
+        )
+
+
+def iter_bom_post_order(bom: Sequence[BOMAssetSpec]) -> list[BOMAssetSpec]:
+    """Return a deterministic post-order (children before parents, deduplicated) list of BOMAssetSpec."""
+    ordered: list[BOMAssetSpec] = []
+    seen: set[str] = set()
+    active_obj_ids: set[int] = set()
+
+    def _visit(node: BOMAssetSpec) -> None:
+        oid = id(node)
+        if oid in active_obj_ids:
+            raise ValueError(f"Cycle detected in BOM tree at archetype_id {node.archetype_id!r}")
+        active_obj_ids.add(oid)
+        try:
+            for child in node.children:
+                _visit(child)
+            if node.archetype_id not in seen:
+                seen.add(node.archetype_id)
+                ordered.append(node)
+        finally:
+            active_obj_ids.remove(oid)
+
+    for root in bom:
+        _visit(root)
+    return ordered
+
+
+def index_bom_tree(bom: Sequence[BOMAssetSpec]) -> dict[str, BOMAssetSpec]:
+    """Return a flat mapping of archetype_id -> BOMAssetSpec across all levels of the BOM tree."""
+    return {spec.archetype_id: spec for spec in iter_bom_post_order(bom)}
+
+
+@dataclass(frozen=True)
 class SceneBlueprint:
     project_id: str
     description: str
@@ -211,7 +272,7 @@ class SceneBlueprint:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
             "project_id": self.project_id,
             "description": self.description,
             "bounds_xy": [float(c) for c in self.bounds_xy],
@@ -237,8 +298,8 @@ class SceneBlueprint:
         )
 
 
-def validate_blueprint(blueprint: SceneBlueprint) -> None:
-    """Fail-closed validation of SceneBlueprint invariants."""
+def validate_blueprint(blueprint: SceneBlueprint, *, max_depth: int = MAX_BOM_DEPTH) -> None:
+    """Fail-closed validation of SceneBlueprint invariants including recursive Sub-BOM trees."""
     if not str(blueprint.project_id).strip():
         raise ValueError("SceneBlueprint.project_id must be non-empty")
     _check_positive_tuple(blueprint.bounds_xy, "SceneBlueprint.bounds_xy", 2)
@@ -253,11 +314,59 @@ def validate_blueprint(blueprint: SceneBlueprint) -> None:
 
     if not blueprint.bom:
         raise ValueError("SceneBlueprint.bom must contain at least one BOMAssetSpec")
+
     bom_ids: set[str] = set()
+    active_obj_ids: set[int] = set()
+    active_archetypes: set[str] = set()
+
+    def _validate_bom_node(node: BOMAssetSpec, depth: int) -> None:
+        oid = id(node)
+        if oid in active_obj_ids or node.archetype_id in active_archetypes:
+            raise ValueError(f"Cycle detected in BOM tree at archetype_id {node.archetype_id!r}")
+        if depth > max_depth:
+            raise ValueError(
+                f"BOM tree depth {depth} exceeds max_depth={max_depth} at archetype_id {node.archetype_id!r}"
+            )
+        if node.archetype_id in bom_ids:
+            raise ValueError(f"Duplicate archetype_id in BOM: {node.archetype_id!r}")
+        bom_ids.add(node.archetype_id)
+
+        active_obj_ids.add(oid)
+        active_archetypes.add(node.archetype_id)
+        try:
+            direct_child_ids: set[str] = set()
+            for child in node.children:
+                if not isinstance(child, BOMAssetSpec):
+                    raise ValueError(
+                        f"BOMAssetSpec({node.archetype_id}).children entries must be BOMAssetSpec, "
+                        f"got {type(child).__name__}"
+                    )
+                direct_child_ids.add(child.archetype_id)
+                _validate_bom_node(child, depth + 1)
+
+            child_inst_ids: set[str] = set()
+            for cp in node.child_placements:
+                if not isinstance(cp, PlacementSpec):
+                    raise ValueError(
+                        f"BOMAssetSpec({node.archetype_id}).child_placements entries must be PlacementSpec, "
+                        f"got {type(cp).__name__}"
+                    )
+                if cp.instance_id in child_inst_ids:
+                    raise ValueError(
+                        f"Duplicate instance_id {cp.instance_id!r} in child_placements of {node.archetype_id!r}"
+                    )
+                child_inst_ids.add(cp.instance_id)
+                if cp.archetype_id not in direct_child_ids:
+                    raise ValueError(
+                        f"Child placement {cp.instance_id!r} in {node.archetype_id!r} references unknown "
+                        f"child archetype_id {cp.archetype_id!r}; declared children: {sorted(direct_child_ids)}"
+                    )
+        finally:
+            active_obj_ids.remove(oid)
+            active_archetypes.remove(node.archetype_id)
+
     for item in blueprint.bom:
-        if item.archetype_id in bom_ids:
-            raise ValueError(f"Duplicate archetype_id in BOM: {item.archetype_id!r}")
-        bom_ids.add(item.archetype_id)
+        _validate_bom_node(item, depth=1)
 
     if not blueprint.placements:
         raise ValueError("SceneBlueprint.placements must contain at least one PlacementSpec")

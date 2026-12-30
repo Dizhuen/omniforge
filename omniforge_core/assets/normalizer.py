@@ -25,7 +25,8 @@ def _compute_collection_mesh_aabb(collection) -> tuple[tuple[float, float, float
     found = False
 
     for obj in list(collection.all_objects):
-        if obj.type != "MESH" or obj.data is None:
+        is_inst = obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None
+        if not ((obj.type == "MESH" and obj.data is not None) or is_inst):
             continue
         aabb = compute_object_world_aabb(obj)
         if aabb is None:
@@ -123,9 +124,16 @@ def normalize_and_pack_asset_blend(
     else:
         with bpy_mod.data.libraries.load(str(src), link=False) as (data_from, data_to):
             data_to.objects = list(data_from.objects)
-        for obj in data_to.objects:
-            if obj is not None:
-                asset_col.objects.link(obj)
+        loaded_objs = [o for o in data_to.objects if o is not None]
+        instanced_internal_objs: set[Any] = set()
+        for obj in loaded_objs:
+            if obj.type == "EMPTY" and obj.instance_type == "COLLECTION" and obj.instance_collection is not None:
+                for child in obj.instance_collection.all_objects:
+                    instanced_internal_objs.add(child)
+        for obj in loaded_objs:
+            if obj in instanced_internal_objs:
+                continue
+            asset_col.objects.link(obj)
 
     if getattr(bpy_mod.context, "view_layer", None) is not None:
         bpy_mod.context.view_layer.update()
