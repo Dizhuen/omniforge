@@ -740,3 +740,242 @@ def check_export_bundle(
         errors=tuple(errors),
         metrics={"file_count": len(manifest), "total_bytes": total_bytes},
     )
+
+
+def check_existing_asset_mutation(
+    diff_report,
+    *,
+    target_refs: tuple[str, ...] | list[str] = (),
+) -> QAResult:
+    """Validate QA profile 'existing_asset_mutation': reject unauthorized edits and no-op mutations."""
+    errors: list[str] = []
+    if not diff_report.ok:
+        errors.extend(diff_report.errors)
+        return QAResult(
+            passed=False,
+            socket="collection",
+            errors=tuple(errors),
+            metrics={
+                "error_code": diff_report.error_code or "UNAUTHORIZED_MUTATION",
+                "mutated_targets": list(diff_report.mutated_targets),
+                "unchanged_targets": list(diff_report.unchanged_targets),
+                "unauthorized_changed": list(diff_report.unauthorized_changed),
+                "unauthorized_deleted": list(diff_report.unauthorized_deleted),
+                "unauthorized_added": list(diff_report.unauthorized_added),
+            },
+        )
+
+    if len(diff_report.mutated_targets) == 0:
+        targets_list = list(target_refs) if target_refs else list(diff_report.unchanged_targets)
+        errors.append(
+            f"NO_OP_MUTATION: none of the permitted target_refs {targets_list} were modified"
+        )
+        return QAResult(
+            passed=False,
+            socket="collection",
+            errors=tuple(errors),
+            metrics={
+                "error_code": "NO_OP_MUTATION",
+                "mutated_targets": [],
+                "unchanged_targets": targets_list,
+            },
+        )
+
+    return QAResult(
+        passed=True,
+        socket="collection",
+        errors=(),
+        metrics={
+            "error_code": "",
+            "mutated_targets": list(diff_report.mutated_targets),
+            "unchanged_targets": list(diff_report.unchanged_targets),
+        },
+    )
+
+
+def check_rig_animation(
+    collection,
+    *,
+    require_action: bool = True,
+    bpy_mod=None,
+) -> QAResult:
+    """Validate 'armature' socket and 'rig_animation' QA profile on Blender 5.3.1 Layered Actions."""
+    from ..compat.compat_53 import iter_action_fcurves
+
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    if collection is None:
+        return QAResult(passed=False, socket="armature", errors=("Owned collection is None",))
+
+    objects = list(collection.all_objects)
+    arm_objs = [o for o in objects if o.type == "ARMATURE" and o.data is not None]
+    if not arm_objs:
+        return QAResult(
+            passed=False,
+            socket="armature",
+            errors=(f"Collection {collection.name!r} contains no ARMATURE object",),
+        )
+
+    errors: list[str] = []
+    total_bones = 0
+    total_fcurves = 0
+    skinned_meshes = 0
+    frame_ranges: list[tuple[float, float]] = []
+    arm_set = set(arm_objs)
+
+    scene = bpy_mod.context.scene
+    prev_frame = int(scene.frame_current)
+
+    try:
+        for arm_obj in arm_objs:
+            bones = list(arm_obj.data.bones)
+            if len(bones) < 1:
+                errors.append(f"Armature {arm_obj.name!r} has 0 bones")
+                continue
+            total_bones += len(bones)
+
+            for bone in bones:
+                if not math.isfinite(float(bone.length)) or float(bone.length) <= 1e-5:
+                    errors.append(
+                        f"Armature {arm_obj.name!r} bone {bone.name!r} has degenerate length={bone.length}"
+                    )
+
+            # Determine start/end frames to verify pose matrices
+            f_start = float(scene.frame_start)
+            f_end = float(scene.frame_end)
+            anim_data = getattr(arm_obj, "animation_data", None)
+            action = getattr(anim_data, "action", None) if anim_data is not None else None
+
+            if action is not None:
+                fcurves = list(iter_action_fcurves(action))
+                total_fcurves += len(fcurves)
+                fr_start, fr_end = float(action.frame_range[0]), float(action.frame_range[1])
+                frame_ranges.append((fr_start, fr_end))
+                if require_action:
+                    if len(fcurves) < 1:
+                        errors.append(f"Armature {arm_obj.name!r} action {action.name!r} has 0 F-curves")
+                    if not (math.isfinite(fr_start) and math.isfinite(fr_end)) or fr_end <= fr_start:
+                        errors.append(
+                            f"Armature {arm_obj.name!r} action {action.name!r} has zero/invalid frame range ({fr_start}, {fr_end})"
+                        )
+                if math.isfinite(fr_start) and math.isfinite(fr_end) and fr_end >= fr_start:
+                    f_start, f_end = fr_start, fr_end
+            elif require_action:
+                errors.append(f"Armature {arm_obj.name!r} has no bound Action (require_action=True)")
+
+            # Check finiteness of all pose bone matrices at start and end frames
+            for check_f in (int(round(f_start)), int(round(f_end))):
+                scene.frame_set(check_f)
+                if getattr(bpy_mod.context, "view_layer", None) is not None:
+                    bpy_mod.context.view_layer.update()
+                if arm_obj.pose is not None:
+                    for pbone in arm_obj.pose.bones:
+                        if not _is_finite_matrix(pbone.matrix):
+                            errors.append(
+                                f"Armature {arm_obj.name!r} pose bone {pbone.name!r} has non-finite matrix at frame {check_f}"
+                            )
+                            break
+    finally:
+        scene.frame_set(prev_frame)
+
+    # Verify skinning weights (vertex_groups) on child or ARMATURE-modified meshes
+    for obj in objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        is_child_of_arm = obj.parent in arm_set
+        has_arm_mod = any(
+            m.type == "ARMATURE" and (m.object is None or m.object in arm_set)
+            for m in obj.modifiers
+        )
+        if is_child_of_arm or has_arm_mod:
+            skinned_meshes += 1
+            if len(obj.vertex_groups) < 1:
+                errors.append(
+                    f"Rigged mesh {obj.name!r} has no vertex_groups (missing skinning weights)"
+                )
+
+    return QAResult(
+        passed=(len(errors) == 0),
+        socket="armature",
+        errors=tuple(errors),
+        metrics={
+            "armature_count": len(arm_objs),
+            "total_bones": total_bones,
+            "total_fcurves": total_fcurves,
+            "skinned_meshes": skinned_meshes,
+            "frame_ranges": frame_ranges,
+        },
+    )
+
+
+def check_simulation_bake(
+    verts_start,
+    verts_end,
+    *,
+    min_displacement: float = 1e-3,
+) -> QAResult:
+    """Validate 'simulation_bake' QA profile: non-zero vertex displacement, 0 NaN/Inf, non-degenerate bounds."""
+    v_start = list(verts_start)
+    v_end = list(verts_end)
+    errors: list[str] = []
+
+    if len(v_start) == 0 or len(v_end) == 0:
+        return QAResult(
+            passed=False,
+            socket="mesh",
+            errors=("Simulation vertex arrays are empty",),
+            metrics={"vertex_count": 0, "has_nan": False},
+        )
+    if len(v_start) != len(v_end):
+        return QAResult(
+            passed=False,
+            socket="mesh",
+            errors=(f"Vertex count mismatch between start ({len(v_start)}) and end ({len(v_end)})",),
+            metrics={"vertex_count": len(v_end), "has_nan": False},
+        )
+
+    has_nan = False
+    dists: list[float] = []
+    min_co = [math.inf, math.inf, math.inf]
+    max_co = [-math.inf, -math.inf, -math.inf]
+
+    for va, vb in zip(v_start, v_end):
+        if not (_is_finite_vec(va) and _is_finite_vec(vb)):
+            has_nan = True
+            continue
+        dists.append(math.dist((float(va[0]), float(va[1]), float(va[2])), (float(vb[0]), float(vb[1]), float(vb[2]))))
+        for i in range(3):
+            c = float(vb[i])
+            if c < min_co[i]:
+                min_co[i] = c
+            if c > max_co[i]:
+                max_co[i] = c
+
+    if has_nan:
+        errors.append("Simulation bake produced NaN/Inf vertex coordinates")
+
+    mean_disp = (sum(dists) / len(dists)) if dists else 0.0
+    max_disp = max(dists) if dists else 0.0
+
+    if not has_nan and max_disp < float(min_displacement):
+        errors.append(
+            f"Simulation bake has negligible deformation (max_displacement={max_disp:.6f}m < {min_displacement}m)"
+        )
+
+    dims = [max_co[i] - min_co[i] for i in range(3)] if dists else [0.0, 0.0, 0.0]
+    if not has_nan and max(dims) <= 1e-5:
+        errors.append(f"Simulation bake has degenerate zero-size bounds (dims={dims})")
+
+    return QAResult(
+        passed=(len(errors) == 0),
+        socket="mesh",
+        errors=tuple(errors),
+        metrics={
+            "vertex_count": len(v_end),
+            "mean_displacement_m": round(mean_disp, 6),
+            "max_displacement_m": round(max_disp, 6),
+            "has_nan": has_nan,
+            "dims": [round(d, 5) for d in dims],
+        },
+    )

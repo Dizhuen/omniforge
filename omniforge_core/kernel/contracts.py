@@ -1,4 +1,4 @@
-"""Core data contracts: 4 universal sockets, Tier 0 cartridge manifest, and StepContext."""
+"""Core data contracts: universal sockets, Tier 0/1 cartridge manifest, and StepContext."""
 
 from __future__ import annotations
 
@@ -9,13 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-UNIVERSAL_SOCKETS = frozenset({"mesh", "collection", "data_table", "export_bundle"})
+UNIVERSAL_SOCKETS = frozenset({"mesh", "collection", "data_table", "export_bundle", "armature"})
 VALID_COMPUTE_CLASSES = frozenset({"interactive_fast", "batch_cpu", "gpu_heavy"})
 VALID_EXECUTION_MODES = frozenset({"parallel_dag", "sequential_stateful"})
 VALID_FORGE_ROLES = frozenset({"render_primary", "collision_proxy", "helper"})
+VALID_QA_PROFILES = frozenset({"default", "existing_asset_mutation", "rig_animation", "simulation_bake"})
 
 DEFAULT_COMPUTE_CLASS = "interactive_fast"
 DEFAULT_EXECUTION_MODE = "parallel_dag"
+DEFAULT_QA_PROFILE = "default"
 OWNED_COLLECTION_PREFIX = "forge::step::"
 
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}$")
@@ -23,7 +25,7 @@ _ENTRYPOINT_RE = re.compile(r"^[a-zA-Z0-9_./\-]+\.py:[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 class ContractError(ValueError):
-    """Raised when a cartridge manifest or input payload violates Tier 0 rules."""
+    """Raised when a cartridge manifest or input payload violates Tier 0/1 rules."""
 
 
 @dataclass(frozen=True)
@@ -71,7 +73,7 @@ class InputSpec:
 
 @dataclass(frozen=True)
 class CartridgeContract:
-    """Tier 0 Minimal cartridge contract with automatic kernel defaults."""
+    """Tier 0/1 cartridge contract with automatic kernel defaults."""
 
     id: str
     entrypoint: str
@@ -82,6 +84,8 @@ class CartridgeContract:
     owned_collection: str = ""
     description: str = ""
     printable_cad: bool = False
+    target_refs: tuple[str, ...] = ()
+    qa_profile: str = DEFAULT_QA_PROFILE
     cartridge_dir: Path | None = None
 
     @property
@@ -122,6 +126,8 @@ class CartridgeContract:
             "owned_collection": self.owned_collection,
             "description": self.description,
             "printable_cad": self.printable_cad,
+            "target_refs": list(self.target_refs),
+            "qa_profile": self.qa_profile,
         }
 
 
@@ -130,7 +136,7 @@ def parse_cartridge_contract(
     *,
     cartridge_dir: Path | None = None,
 ) -> CartridgeContract:
-    """Validate Tier 0 required fields and populate kernel defaults."""
+    """Validate Tier 0/1 required fields and populate kernel defaults."""
     required = ("id", "entrypoint", "inputs", "output_socket")
     missing = [k for k in required if k not in data]
     if missing:
@@ -178,6 +184,17 @@ def parse_cartridge_contract(
     if execution_mode not in VALID_EXECUTION_MODES:
         raise ContractError(f"Invalid execution_mode: {execution_mode!r}")
 
+    raw_target_refs = data.get("target_refs", [])
+    if not isinstance(raw_target_refs, list) or any(not isinstance(r, str) or not r.strip() for r in raw_target_refs):
+        raise ContractError("'target_refs' must be a list of non-empty object name strings")
+    target_refs = tuple(r.strip() for r in raw_target_refs)
+
+    qa_profile = str(data.get("qa_profile", DEFAULT_QA_PROFILE))
+    if qa_profile not in VALID_QA_PROFILES:
+        raise ContractError(
+            f"Invalid qa_profile {qa_profile!r}; expected one of {sorted(VALID_QA_PROFILES)}"
+        )
+
     owned_collection = str(data.get("owned_collection") or f"{OWNED_COLLECTION_PREFIX}{cid}")
 
     return CartridgeContract(
@@ -190,6 +207,8 @@ def parse_cartridge_contract(
         owned_collection=owned_collection,
         description=str(data.get("description", "")),
         printable_cad=bool(data.get("printable_cad", False)),
+        target_refs=target_refs,
+        qa_profile=qa_profile,
         cartridge_dir=cartridge_dir,
     )
 
@@ -213,6 +232,7 @@ class StepContext:
     export_dir: Path
     seed: int = 0
     scene_metadata: dict[str, Any] = field(default_factory=dict)
+    target_refs: tuple[str, ...] = ()
     _collection: Any = None
 
     def rng(self, seed: int | None = None) -> random.Random:

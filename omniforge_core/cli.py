@@ -25,7 +25,7 @@ from .kernel.playbooks import (
     build_default_playbook,
     select_playbook,
 )
-from .kernel.runner import ForgeRunner, StepSpec, execute_deferred_gpu_jobs
+from .kernel.runner import ForgeRunner, StepSpec, execute_deferred_gpu_jobs, run_batch_map
 from .kernel.stage_gate import StageGateMachine, StageGateViolationError
 from .packaging import build_blender_extension_zip
 from .qa.vlm_critic import (
@@ -207,6 +207,8 @@ def _parse_steps_list(raw_steps: list[dict[str, Any]], *, workspace: Path) -> li
                 required_table_keys=tuple(str(k) for k in item.get("required_table_keys", ())),
                 printable_cad_override=bool(item.get("printable_cad_override", False)),
                 task_goal=str(item.get("task_goal", "")),
+                target_refs=tuple(str(r) for r in item.get("target_refs", ())),
+                qa_profile=item.get("qa_profile"),
             )
         )
     return specs
@@ -442,6 +444,38 @@ def cmd_execute_deferred(
     )
 
 
+def cmd_run_batch(
+    workspace: str | Path,
+    cartridge: str,
+    variants_table_path: str | Path,
+    *,
+    output_dir: str | Path | None = None,
+    base_params: dict[str, Any] | None = None,
+    sample_preview_count: int = 3,
+    export_glb: bool = True,
+    step_prefix: str = "batch",
+    render_engine: str = "WORKBENCH",
+) -> dict[str, Any]:
+    """Run batch_map over a CSV/JSON variants table and produce batch_manifest.json + contact sheet."""
+    fdir = _forge_dir(workspace)
+    fdir.mkdir(parents=True, exist_ok=True)
+    cdir = _resolve_cartridge_dir(cartridge, workspace=fdir.parent)
+    out_dir = Path(output_dir).resolve() if output_dir else (fdir / "exports" / f"batch_{step_prefix}")
+    engine = _ENGINE_ALIASES.get(str(render_engine).upper(), "BLENDER_WORKBENCH")
+    return run_batch_map(
+        cartridge_path=cdir,
+        variants_table_path=variants_table_path,
+        base_params=base_params,
+        output_dir=out_dir,
+        sample_preview_count=int(sample_preview_count),
+        export_glb=bool(export_glb),
+        step_prefix=str(step_prefix),
+        forge_dir=fdir,
+        python_executable=sys.executable,
+        render_engine=engine,
+    )
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -494,6 +528,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_def.add_argument("--device", default="AUTO", choices=["AUTO", "CPU", "GPU"])
     p_def.add_argument("--out-blend", default=None)
 
+    p_batch = sub.add_parser("run-batch", help="Run batch_map generation over a CSV/JSON variants table")
+    p_batch.add_argument("--workspace", required=True)
+    p_batch.add_argument("--cartridge", required=True)
+    p_batch.add_argument("--variants", required=True)
+    p_batch.add_argument("--out-dir", default=None)
+    p_batch.add_argument("--base-params-json", default=None)
+    p_batch.add_argument("--sample-previews", type=int, default=3)
+    p_batch.add_argument("--no-glb", action="store_true")
+    p_batch.add_argument("--prefix", default="batch")
+    p_batch.add_argument("--render-engine", default="WORKBENCH", choices=["WORKBENCH", "CYCLES", "BLENDER_WORKBENCH"])
+
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
     p_ext.add_argument("--repo-root", default=None)
@@ -540,6 +585,22 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 device_preference=args.device,
                 out_blend=args.out_blend,
+            )
+        elif args.command == "run-batch":
+            base_params = None
+            if args.base_params_json:
+                bp_path = Path(args.base_params_json)
+                base_params = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.is_file() else json.loads(args.base_params_json)
+            res = cmd_run_batch(
+                args.workspace,
+                args.cartridge,
+                args.variants,
+                output_dir=args.out_dir,
+                base_params=base_params,
+                sample_preview_count=args.sample_previews,
+                export_glb=not bool(args.no_glb),
+                step_prefix=args.prefix,
+                render_engine=args.render_engine,
             )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)

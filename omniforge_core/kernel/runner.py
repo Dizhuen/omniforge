@@ -5,6 +5,7 @@ strict GPU-offload enforcement, and Approval Gate emission.
 
 from __future__ import annotations
 
+import csv
 import json
 import threading
 import time
@@ -21,8 +22,10 @@ from ..qa.checks import (
     QAResult,
     SpatialQAConfig,
     check_data_table,
+    check_existing_asset_mutation,
     check_export_bundle,
     check_mesh_or_collection,
+    check_rig_animation,
 )
 from ..qa.contact_sheet import build_contact_sheet
 from ..qa.render_inspect import RenderInspectResult, render_inspect
@@ -43,9 +46,11 @@ from ..sandbox.worker import (
     DEFAULT_MAX_RSS_MIB,
     DEFAULT_TIMEOUT_SEC,
     WorkerResult,
+    compute_sha256,
     run_cartridge_in_subprocess,
 )
 from .contracts import CartridgeContract, load_cartridge_contract
+from .scoped_diff import capture_scene_digest, evaluate_scoped_diff
 from .merge import MergeResult, merge_step_output, remove_step_collection
 from .snapshot import SnapshotManager, SnapshotRecord
 
@@ -68,6 +73,8 @@ class StepSpec:
     spatial_qa: SpatialQAConfig | None = None
     printable_cad_override: bool = False
     task_goal: str = ""
+    target_refs: tuple[str, ...] = ()
+    qa_profile: str | None = None
 
 
 @dataclass
@@ -302,12 +309,24 @@ class ForgeRunner:
         last_inspect: RenderInspectResult | None = None
         last_vlm: VLMCritiqueVerdict | None = None
 
-        mutates_scene = contract.output_socket in ("mesh", "collection", "export_bundle")
+        effective_target_refs = tuple(step.target_refs) or tuple(contract.target_refs)
+        effective_qa_profile = step.qa_profile or contract.qa_profile
+        is_scoped_edit = bool(effective_target_refs)
+
+        mutates_scene = (
+            contract.output_socket in ("mesh", "collection", "export_bundle", "armature")
+            or is_scoped_edit
+        )
         pre_step_snap: SnapshotRecord | None = None
+        before_digest: dict[str, dict[str, Any]] | None = None
         if mutates_scene:
-            if bpy_mod is None and contract.output_socket in ("mesh", "collection"):
+            if bpy_mod is None and (
+                contract.output_socket in ("mesh", "collection", "armature") or is_scoped_edit
+            ):
                 import bpy as bpy_mod  # type: ignore
             if bpy_mod is not None:
+                if is_scoped_edit:
+                    before_digest = capture_scene_digest(bpy_mod=bpy_mod)
                 pre_step_snap = self.snapshots.create_snapshot(
                     label=f"pre_step_{step.step_id}",
                     bpy_mod=bpy_mod,
@@ -340,6 +359,8 @@ class ForgeRunner:
                     timeout_sec=self.timeout_sec,
                     max_rss_mib=self.max_rss_mib,
                     use_bwrap=self.use_bwrap,
+                    input_blend=pre_step_snap.path if (is_scoped_edit and pre_step_snap is not None) else None,
+                    target_refs=effective_target_refs,
                 )
             last_worker = wres
 
@@ -354,7 +375,63 @@ class ForgeRunner:
             inspect_res: RenderInspectResult | None = None
             vlm_verdict: VLMCritiqueVerdict | None = None
 
-            if contract.output_socket in ("mesh", "collection"):
+            if is_scoped_edit:
+                assert bpy_mod is not None
+                assert wres.step_blend_path is not None
+                assert before_digest is not None
+                bpy_mod.ops.wm.open_mainfile(
+                    filepath=str(wres.step_blend_path),
+                    load_ui=False,
+                    use_scripts=False,
+                )
+                after_digest = capture_scene_digest(bpy_mod=bpy_mod)
+                owned_col = bpy_mod.data.collections.get(owned_col_name)
+                allowed_new = (
+                    [o.name for o in owned_col.all_objects if o.name not in before_digest]
+                    if owned_col is not None
+                    else []
+                )
+                diff_report = evaluate_scoped_diff(
+                    before_digest,
+                    after_digest,
+                    target_refs=effective_target_refs,
+                    allowed_new_objects=allowed_new,
+                )
+                qa_res = check_existing_asset_mutation(
+                    diff_report,
+                    target_refs=effective_target_refs,
+                )
+                last_qa = qa_res
+                if not qa_res.passed:
+                    last_error = "; ".join(qa_res.errors)
+                    rolled_back_id = _rollback_step_scene()
+                    params = self._attempt_repair(step, attempt, last_error, params, on_repair)
+                    continue
+
+            elif contract.output_socket == "armature":
+                assert bpy_mod is not None
+                assert wres.step_blend_path is not None
+                merge_res = merge_step_output(
+                    step_id=step.step_id,
+                    step_blend_path=wres.step_blend_path,
+                    owned_collection_name=wres.owned_collection,
+                    link=False,
+                    bpy_mod=bpy_mod,
+                )
+                col = bpy_mod.data.collections.get(merge_res.collection_name)
+                qa_res = check_rig_animation(
+                    col,
+                    require_action=(effective_qa_profile != "default" or True),
+                    bpy_mod=bpy_mod,
+                )
+                last_qa = qa_res
+                if not qa_res.passed:
+                    last_error = "; ".join(qa_res.errors)
+                    rolled_back_id = _rollback_step_scene()
+                    params = self._attempt_repair(step, attempt, last_error, params, on_repair)
+                    continue
+
+            elif contract.output_socket in ("mesh", "collection"):
                 assert bpy_mod is not None
                 assert wres.step_blend_path is not None
                 merge_res = merge_step_output(
@@ -666,4 +743,261 @@ def execute_deferred_gpu_jobs(
         "device_info": device_info,
         "output_blend": str(saved_blend) if saved_blend is not None else None,
         "results": results,
+    }
+
+
+def _coerce_csv_value(raw_val: str, spec_type: str) -> Any:
+    text = raw_val.strip()
+    if spec_type == "int":
+        return int(text)
+    if spec_type == "float":
+        return float(text)
+    if spec_type == "bool":
+        low = text.lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+        raise ValueError(f"Cannot coerce {raw_val!r} to bool")
+    if spec_type in ("list", "dict"):
+        return json.loads(text)
+    return raw_val
+
+
+def _load_variants_table(
+    variants_table_path: str | Path,
+    contract: CartridgeContract,
+) -> list[dict[str, Any]]:
+    p = Path(variants_table_path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Variants table not found: {p}")
+
+    suffix = p.suffix.lower()
+    if suffix == ".json":
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw):
+            raise ValueError("JSON variants table must be a list of parameter dicts")
+        return [dict(r) for r in raw]
+
+    if suffix == ".csv":
+        rows: list[dict[str, Any]] = []
+        with p.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                coerced: dict[str, Any] = {}
+                for k, v in row.items():
+                    if k is None or v is None:
+                        continue
+                    key = k.strip()
+                    if not key or v.strip() == "":
+                        continue
+                    if key in contract.inputs:
+                        coerced[key] = _coerce_csv_value(v, contract.inputs[key].type)
+                    else:
+                        coerced[key] = v
+                rows.append(coerced)
+        return rows
+
+    raise ValueError(f"Unsupported variants table format {suffix!r}; expected .csv or .json")
+
+
+def run_batch_map(
+    cartridge_path: str | Path,
+    variants_table_path: str | Path,
+    *,
+    base_params: dict[str, Any] | None = None,
+    output_dir: str | Path,
+    sample_preview_count: int = 3,
+    export_glb: bool = True,
+    step_prefix: str = "batch",
+    forge_dir: str | Path | None = None,
+    python_executable: str | None = None,
+    render_engine: str = "BLENDER_WORKBENCH",
+    render_resolution: tuple[int, int] = (256, 256),
+    bpy_mod=None,
+) -> dict[str, Any]:
+    """Expand a CSV/JSON variants table into N isolated parallel_dag runs with QA, GLB/blend export, and contact sheet."""
+    cdir = Path(cartridge_path).resolve()
+    contract = load_cartridge_contract(cdir)
+    variant_rows = _load_variants_table(variants_table_path, contract)
+    if not variant_rows:
+        raise ValueError(f"Variants table {variants_table_path} contains 0 rows")
+
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fdir = Path(forge_dir).resolve() if forge_dir is not None else (out_dir / ".forge")
+    fdir.mkdir(parents=True, exist_ok=True)
+
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    base = dict(base_params or {})
+    steps: list[StepSpec] = []
+    job_entries: list[JobEntry] = []
+    for idx, row in enumerate(variant_rows):
+        sid = f"{step_prefix}_{idx:03d}"
+        merged_params = {**base, **row}
+        steps.append(
+            StepSpec(
+                step_id=sid,
+                cartridge_dir=cdir,
+                params=merged_params,
+                seed=idx,
+                render_engine=render_engine,
+                render_resolution=render_resolution,
+            )
+        )
+        je = classify_job(
+            sid,
+            contract,
+            cartridge_path=cdir,
+            params=merged_params,
+            seed=idx,
+            status="planned",
+        )
+        # Batch variants are independent parallel_dag jobs in job_manifest.json
+        job_entries.append(
+            JobEntry(
+                step_id=je.step_id,
+                cartridge_id=je.cartridge_id,
+                execution_mode="parallel_dag",
+                compute_class=je.compute_class,
+                estimated_scene_mib=je.estimated_scene_mib,
+                target_host=je.target_host,
+                reason=je.reason,
+                cartridge_path=je.cartridge_path,
+                params=je.params,
+                output_socket=je.output_socket,
+                seed=je.seed,
+                status="planned",
+            )
+        )
+
+    write_job_manifest(fdir, job_entries, max_concurrent_heavy_workers=1)
+
+    runner = ForgeRunner(
+        forge_dir=fdir,
+        python_executable=python_executable,
+        vm_strict_mode=False,
+    )
+
+    variants_report: list[dict[str, Any]] = []
+    preview_images: list[Path] = []
+    succeeded = 0
+    failed = 0
+
+    for step in steps:
+        bpy_mod.ops.wm.read_factory_settings(use_empty=True)
+        rep = runner._run_single_step(
+            step,
+            contract,
+            scene_metadata={"batch_mode": True, "completed_steps": []},
+            bpy_mod=bpy_mod,
+        )
+
+        blend_out: Path | None = None
+        blend_sha: str | None = None
+        glb_out: Path | None = None
+        glb_sha: str | None = None
+
+        if rep.ok:
+            succeeded += 1
+            blend_out = save_atomic_compressed_blend(out_dir / f"{step.step_id}.blend", bpy_mod=bpy_mod)
+            blend_sha = compute_sha256(blend_out)
+
+            if export_glb:
+                glb_target = out_dir / f"{step.step_id}.glb"
+                bpy_mod.ops.export_scene.gltf(
+                    filepath=str(glb_target),
+                    export_format="GLB",
+                )
+                if glb_target.is_file():
+                    glb_out = glb_target
+                    glb_sha = compute_sha256(glb_out)
+
+            if len(preview_images) < max(0, int(sample_preview_count)):
+                col = (
+                    bpy_mod.data.collections.get(rep.merge_result.collection_name)
+                    if rep.merge_result
+                    else None
+                )
+                ins = render_inspect(
+                    out_dir / "previews" / step.step_id,
+                    mode="hero_shot",
+                    engine=render_engine,
+                    resolution=render_resolution,
+                    target_collection=col,
+                    bpy_mod=bpy_mod,
+                )
+                if ins.image_paths:
+                    preview_images.append(ins.image_paths[0])
+
+            update_job_manifest_entry(
+                fdir,
+                step.step_id,
+                {"status": "completed", "output_blend": str(blend_out), "error": None},
+            )
+        else:
+            failed += 1
+            update_job_manifest_entry(
+                fdir,
+                step.step_id,
+                {"status": "failed", "error": rep.error or "Batch variant failed"},
+            )
+
+        variants_report.append(
+            {
+                "step_id": step.step_id,
+                "ok": rep.ok,
+                "attempts": rep.attempts,
+                "params": step.params,
+                "qa_passed": bool(rep.qa_result.passed) if rep.qa_result else False,
+                "blend_path": str(blend_out) if blend_out else None,
+                "blend_sha256": blend_sha,
+                "glb_path": str(glb_out) if glb_out else None,
+                "glb_sha256": glb_sha,
+                "error": rep.error or None,
+            }
+        )
+
+    contact_sheet_path: Path | None = None
+    if preview_images:
+        cols = min(3, max(1, len(preview_images)))
+        contact_sheet_path = build_contact_sheet(
+            preview_images,
+            out_dir / "batch_preview_contact_sheet.png",
+            cols=cols,
+            bpy_mod=bpy_mod,
+        )
+
+    all_ok = failed == 0 and succeeded == len(steps)
+    manifest_payload = {
+        "schema_version": "1.0",
+        "generated_at": time.time(),
+        "cartridge_id": contract.id,
+        "cartridge_path": str(cdir),
+        "variants_table_path": str(Path(variants_table_path).resolve()),
+        "total_variants": len(steps),
+        "succeeded_count": succeeded,
+        "failed_count": failed,
+        "all_ok": all_ok,
+        "contact_sheet_path": str(contact_sheet_path) if contact_sheet_path else None,
+        "job_manifest_path": str(fdir / "job_manifest.json"),
+        "variants": variants_report,
+    }
+    manifest_path = out_dir / "batch_manifest.json"
+    tmp_manifest = out_dir / ".batch_manifest.json.tmp"
+    tmp_manifest.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_manifest.replace(manifest_path)
+
+    return {
+        "ok": all_ok,
+        "cartridge_id": contract.id,
+        "total_variants": len(steps),
+        "succeeded_count": succeeded,
+        "failed_count": failed,
+        "batch_manifest_path": str(manifest_path),
+        "job_manifest_path": str(fdir / "job_manifest.json"),
+        "contact_sheet_path": str(contact_sheet_path) if contact_sheet_path else None,
+        "variants": variants_report,
     }

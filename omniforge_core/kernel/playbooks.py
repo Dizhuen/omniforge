@@ -206,21 +206,21 @@ def build_default_playbook() -> PlaybookSpec:
             ),
             "BLOCKOUT": StageGatePolicy(
                 stage="BLOCKOUT",
-                allowed_sockets=("mesh", "collection"),
+                allowed_sockets=("mesh", "collection", "armature"),
                 spatial_qa=SpatialQAConfig(check_overlap=True, check_grounding=True, check_materials=False),
                 inspect_modes=("hero_shot",),
                 default_inspect_mode="hero_shot",
             ),
             "ASSEMBLY_DETAILING": StageGatePolicy(
                 stage="ASSEMBLY_DETAILING",
-                allowed_sockets=("mesh", "collection"),
+                allowed_sockets=("mesh", "collection", "armature"),
                 spatial_qa=SpatialQAConfig(check_overlap=True, check_grounding=True, check_materials=False),
                 inspect_modes=("orbit_4view",),
                 default_inspect_mode="orbit_4view",
             ),
             "LOOKDEV_LIGHTING": StageGatePolicy(
                 stage="LOOKDEV_LIGHTING",
-                allowed_sockets=("mesh", "collection"),
+                allowed_sockets=("mesh", "collection", "armature"),
                 spatial_qa=SpatialQAConfig(check_overlap=True, check_grounding=True, check_materials=True),
                 anti_slop={
                     "require_lighting": True,

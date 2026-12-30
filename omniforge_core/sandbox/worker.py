@@ -120,6 +120,8 @@ def run_cartridge_in_subprocess(
     max_rss_mib: float = DEFAULT_MAX_RSS_MIB,
     poll_interval_sec: float = 0.02,
     use_bwrap: bool = False,
+    input_blend: str | Path | None = None,
+    target_refs: tuple[str, ...] | list[str] = (),
 ) -> WorkerResult:
     """Execute a cartridge inside a fresh ephemeral headless subprocess."""
     forge_path = Path(forge_dir).resolve()
@@ -149,6 +151,8 @@ def run_cartridge_in_subprocess(
         "export_dir": str(exports_dir),
         "result_path": str(result_path),
         "scene_metadata": scene_metadata or {},
+        "input_blend": str(Path(input_blend).resolve()) if input_blend else None,
+        "target_refs": list(target_refs) if target_refs else list(contract.target_refs),
     }
     payload_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -270,7 +274,10 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
     scene_metadata = payload.get("scene_metadata", {})
 
     contract = load_cartridge_contract(cartridge_dir)
-    needs_bpy = contract.output_socket in ("mesh", "collection", "export_bundle")
+    effective_target_refs = tuple(str(r) for r in (payload.get("target_refs") or contract.target_refs))
+    input_blend_raw = payload.get("input_blend")
+    is_scoped_edit = bool(effective_target_refs and input_blend_raw)
+    needs_bpy = contract.output_socket in ("mesh", "collection", "export_bundle", "armature") or is_scoped_edit
     bpy_mod = None
     owned_col = None
 
@@ -287,12 +294,26 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         ensure_blender_53(bpy_mod)
         disable_auto_run_scripts(bpy_mod)
 
-        bpy_mod.ops.wm.read_factory_settings(use_empty=True)
+        if is_scoped_edit:
+            in_blend_path = Path(str(input_blend_raw)).resolve()
+            if not in_blend_path.is_file():
+                raise FileNotFoundError(f"Scoped edit input_blend not found: {in_blend_path}")
+            bpy_mod.ops.wm.open_mainfile(
+                filepath=str(in_blend_path),
+                load_ui=False,
+                use_scripts=False,
+            )
+        else:
+            bpy_mod.ops.wm.read_factory_settings(use_empty=True)
+
         disable_auto_run_scripts(bpy_mod)
         force_cpu_compositor(bpy_mod.context.scene)
 
-        owned_col = bpy_mod.data.collections.new(owned_collection_name)
-        bpy_mod.context.scene.collection.children.link(owned_col)
+        owned_col = bpy_mod.data.collections.get(owned_collection_name)
+        if owned_col is None:
+            owned_col = bpy_mod.data.collections.new(owned_collection_name)
+        if owned_col.name not in bpy_mod.context.scene.collection.children:
+            bpy_mod.context.scene.collection.children.link(owned_col)
 
     build_fn = _load_entrypoint(cartridge_dir, contract)
 
@@ -302,6 +323,7 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         export_dir=export_dir,
         seed=seed,
         scene_metadata=scene_metadata,
+        target_refs=effective_target_refs,
         _collection=owned_col,
     )
 
@@ -317,7 +339,7 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "extra": {},
     }
 
-    if contract.output_socket in ("mesh", "collection"):
+    if contract.output_socket in ("mesh", "collection", "armature") or is_scoped_edit:
         for obj in owned_col.all_objects:
             if "forge_role" not in obj:
                 obj["forge_role"] = "render_primary"
@@ -325,6 +347,7 @@ def _execute_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         saved = save_atomic_compressed_blend(step_blend_path, bpy_mod=bpy_mod)
         result["step_blend_path"] = str(saved)
         result["extra"]["object_count"] = len(list(owned_col.all_objects))
+        result["extra"]["is_scoped_edit"] = is_scoped_edit
 
     elif contract.output_socket == "data_table":
         table_path = export_dir / f"{step_id}.json"

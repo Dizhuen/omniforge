@@ -106,6 +106,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["workspace", "decision"],
         },
     },
+    {
+        "name": "omniforge_run_batch",
+        "description": "Run batch_map over a CSV or JSON variants table, executing isolated QA-checked parallel_dag builds with .blend/.glb export, batch_manifest.json, and preview contact sheet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "cartridge": {"type": "string", "description": "Cartridge id or directory path"},
+                "variants_table_path": {"type": "string", "description": "Path to CSV or JSON variants table"},
+                "output_dir": {"type": "string"},
+                "base_params": {"type": "object"},
+                "sample_preview_count": {"type": "integer", "default": 3},
+                "export_glb": {"type": "boolean", "default": True},
+                "step_prefix": {"type": "string", "default": "batch"},
+                "render_engine": {"type": "string", "enum": ["WORKBENCH", "CYCLES"]},
+            },
+            "required": ["workspace", "cartridge", "variants_table_path"],
+        },
+    },
 ]
 
 
@@ -148,6 +167,18 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             workspace=arguments["workspace"],
             decision=arguments["decision"],
             note=arguments.get("note"),
+        )
+    if name == "omniforge_run_batch":
+        return cli.cmd_run_batch(
+            workspace=arguments["workspace"],
+            cartridge=arguments["cartridge"],
+            variants_table_path=arguments["variants_table_path"],
+            output_dir=arguments.get("output_dir"),
+            base_params=arguments.get("base_params"),
+            sample_preview_count=int(arguments.get("sample_preview_count", 3)),
+            export_glb=bool(arguments.get("export_glb", True)),
+            step_prefix=str(arguments.get("step_prefix", "batch")),
+            render_engine=str(arguments.get("render_engine", "WORKBENCH")),
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 

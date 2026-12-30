@@ -324,3 +324,52 @@ def unregister_exit_cleanup(callback: Optional[Callable] = None, bpy_mod=None) -
             handlers.remove(fn)
         if fn in _REGISTERED_CLEANUPS:
             _REGISTERED_CLEANUPS.remove(fn)
+
+
+def iter_action_fcurves(action) -> Iterator[Any]:
+    """Yield all F-curves from a Blender 5.x Layered Action (layers -> strips -> channelbags -> fcurves).
+
+    Falls back to legacy ``action.fcurves`` only if ``layers`` is absent.
+    """
+    if action is None:
+        return
+    layers = getattr(action, "layers", None)
+    if layers is not None:
+        for layer in layers:
+            for strip in getattr(layer, "strips", ()):
+                for cb in getattr(strip, "channelbags", ()):
+                    for fc in getattr(cb, "fcurves", ()):
+                        yield fc
+        return
+    legacy_fcurves = getattr(action, "fcurves", None)
+    if legacy_fcurves is not None:
+        for fc in legacy_fcurves:
+            yield fc
+
+
+def insert_keyframe_53(
+    target,
+    data_path: str,
+    *,
+    frame: float,
+    index: int = -1,
+    action_name: str | None = None,
+    bpy_mod=None,
+):
+    """Insert a keyframe on a Blender 5.3.1 object/ID using Layered Actions without legacy fcurves errors.
+
+    Returns the bound ``Action`` data-block.
+    """
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    if target.animation_data is None:
+        target.animation_data_create()
+    if action_name and target.animation_data.action is None:
+        act = bpy_mod.data.actions.new(name=str(action_name))
+        target.animation_data.action = act
+
+    ok = target.keyframe_insert(data_path=str(data_path), frame=float(frame), index=int(index))
+    if not ok:
+        raise RuntimeError(f"keyframe_insert failed for {target!r} path={data_path!r} frame={frame}")
+    return target.animation_data.action
