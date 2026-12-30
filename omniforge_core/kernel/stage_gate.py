@@ -302,9 +302,17 @@ class StageGateMachine:
         self.stage_statuses: dict[str, str] = {s: "PENDING" for s in STAGE_ORDER}
         self.stage_records: dict[str, StageExecutionRecord] = {}
         self._stage_collections: dict[str, list[str]] = {s: [] for s in STAGE_ORDER}
+        self._stage_inspect_images: dict[str, list[Path]] = {s: [] for s in STAGE_ORDER}
         self.current_stage: str = STAGE_ORDER[0]
-        self._collected_inspect_images: list[Path] = []
         self._persist_state()
+
+    @property
+    def _collected_inspect_images(self) -> list[Path]:
+        """Ordered list of inspection images from all currently valid PASSED stages."""
+        imgs: list[Path] = []
+        for st in STAGE_ORDER:
+            imgs.extend(self._stage_inspect_images[st])
+        return imgs
 
     def _persist_state(self) -> Path:
         state_path = self.forge_dir / "stage_gate_state.json"
@@ -371,6 +379,7 @@ class StageGateMachine:
         inspect_mode: str | tuple[str, ...] | None = None,
         render_engine: str = "BLENDER_WORKBENCH",
         render_resolution: tuple[int, int] = (256, 256),
+        render_samples: int = 16,
         save_final_blend_path: str | Path | None = None,
         export_scene_glb_path: str | Path | None = None,
         clear_previous_stage_collections: bool = False,
@@ -387,12 +396,23 @@ class StageGateMachine:
             self.validate_step_allowed(stage, contract, step_id=step.step_id)
             contracts[step.step_id] = contract
 
-        # 2b. Invalidate all subsequent stages (> k) whenever stage k is (re-)executed
+        # 2b. Invalidate all subsequent stages (> k) whenever stage k is (re-)executed,
+        # cleaning up later-stage Blender collections and stale inspection images
         stage_idx = STAGE_ORDER.index(stage)
+        removed_later_cols = False
         for later_stage in STAGE_ORDER[stage_idx + 1 :]:
             if self.stage_statuses[later_stage] != "PENDING":
                 self.stage_statuses[later_stage] = "PENDING"
                 self.stage_records.pop(later_stage, None)
+            if bpy_mod is not None and self._stage_collections[later_stage]:
+                for col_name in list(self._stage_collections[later_stage]):
+                    if remove_step_collection(col_name, bpy_mod=bpy_mod):
+                        removed_later_cols = True
+            self._stage_collections[later_stage] = []
+            self._stage_inspect_images[later_stage] = []
+        self._stage_inspect_images[stage] = []
+        if removed_later_cols and bpy_mod is not None:
+            purge_orphans(bpy_mod=bpy_mod)
         self.current_stage = stage
         self._persist_state()
 
@@ -446,6 +466,7 @@ class StageGateMachine:
 
         # 4. Run DAG steps (if any)
         step_reports: list[StepExecutionReport] = []
+        stage_inspect_images: list[Path] = []
         if enforced_steps:
             step_reports = runner.run_dag(
                 enforced_steps,
@@ -459,7 +480,7 @@ class StageGateMachine:
             )
             for rep in step_reports:
                 if rep.inspect_result is not None:
-                    self._collected_inspect_images.extend(rep.inspect_result.image_paths)
+                    stage_inspect_images.extend(rep.inspect_result.image_paths)
 
         steps_ok = all(r.ok for r in step_reports)
         if not steps_ok:
@@ -503,12 +524,13 @@ class StageGateMachine:
                     mode=mode_to_use,
                     engine=render_engine,
                     resolution=render_resolution,
+                    samples=render_samples,
                     target_collection=None,
                     ground_z=lookdev_gz,
                     save_contact_sheet=(mode_to_use == "street_showcase"),
                     bpy_mod=bpy_mod,
                 )
-                self._collected_inspect_images.extend(stage_inspect.image_paths)
+                stage_inspect_images.extend(stage_inspect.image_paths)
                 assert effective_critic is not None
                 stage_vlm = effective_critic(
                     "lookdev_lighting",
@@ -532,6 +554,16 @@ class StageGateMachine:
         if not gate_res.passed:
             gate_errors.extend(gate_res.errors)
 
+        if stage == "POLISH_EXPORT":
+            has_direct_export = bpy_mod is not None and (
+                save_final_blend_path is not None or export_scene_glb_path is not None
+            )
+            if not enforced_steps and not has_direct_export:
+                gate_errors.append(
+                    "POLISH_EXPORT requires at least one export artifact "
+                    "(non-empty steps, save_final_blend_path, or export_scene_glb_path)"
+                )
+
         if gate_errors:
             if pre_stage_snap is not None and bpy_mod is not None:
                 runner.snapshots.rollback(pre_stage_snap.snapshot_id, bpy_mod=bpy_mod)
@@ -549,10 +581,11 @@ class StageGateMachine:
             self.stage_records[stage] = rec
             return rec
 
-        # 6. Stage PASSED -> record owned collections, update FSM state, and run POLISH_EXPORT deliverables
+        # 6. Stage PASSED -> record owned collections & inspect images, update FSM state, and run POLISH_EXPORT deliverables
         merged_cols = [r.merge_result.collection_name for r in step_reports if r.merge_result is not None]
         if merged_cols:
             self._stage_collections[stage] = merged_cols
+        self._stage_inspect_images[stage] = list(stage_inspect_images)
 
         self.stage_statuses[stage] = "PASSED"
         if stage_idx + 1 < len(STAGE_ORDER):
@@ -573,9 +606,10 @@ class StageGateMachine:
         approval_gate_path: Path | None = None
         should_emit_gate = (stage == "POLISH_EXPORT") if emit_approval_gate is None else bool(emit_approval_gate)
         if should_emit_gate:
-            if self._collected_inspect_images and bpy_mod is not None:
+            collected_images = self._collected_inspect_images
+            if collected_images and bpy_mod is not None:
                 # Use the latest 4 inspection views for a crisp 2x2 Approval Gate contact sheet
-                sheet_views = self._collected_inspect_images[-4:]
+                sheet_views = collected_images[-4:]
                 contact_sheet_path = build_contact_sheet(
                     sheet_views,
                     self.forge_dir / "exports" / f"{self.playbook.id}_approval_sheet.png",

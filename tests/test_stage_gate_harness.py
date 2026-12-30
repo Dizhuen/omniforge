@@ -38,7 +38,7 @@ from omniforge_core.qa.render_inspect import (
     _eye_level_view,
     render_inspect,
 )
-from omniforge_core.qa.vlm_critic import heuristic_visual_critic
+from omniforge_core.qa.vlm_critic import _decode_png_stats, heuristic_visual_critic
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIB_DIR = REPO_ROOT / "library"
@@ -249,6 +249,10 @@ def test_playbook_router_and_context_builder():
     # Word-boundary hygiene: 'столица' must NOT match 'стол', 'facade' must NOT match 'cad'
     assert select_playbook("Абстрактная столица будущего").id == "default_5stage"
     assert select_playbook("Abstract facade sculpture").id == "default_5stage"
+    # Word-boundary hygiene for >= 5-char keywords: 'tablet' != 'table', 'chairman' != 'chair'
+    assert select_playbook("Sleek modern tablet device").id == "default_5stage"
+    assert select_playbook("Corporate chairman portrait").id == "default_5stage"
+    assert select_playbook("Wooden table and chairs").id == "hero_prop"
 
     pb_cad = select_playbook("Инженерный кронштейн под 3D печать")
     assert pb_cad.id == "parametric_cad"
@@ -508,9 +512,10 @@ def test_stage_gate_multistep_rollback_on_step2_failure(tmp_path: Path):
 
 
 def test_stage_gate_invalidation_on_stage_rerun(tmp_path: Path):
-    """Re-running an already PASSED stage k automatically resets all stages > k back to PENDING."""
+    """Re-running an already PASSED stage k removes later-stage collections, clears stale PNGs, and resets stages > k."""
     forge_dir = tmp_path / ".forge"
     blockout_dir = _write_blockout_ground_cartridge(tmp_path / "inv_ground")
+    box_dir = _write_sloppy_cube_cartridge(tmp_path / "inv_box")
     asset_lib = _build_modular_building_library(tmp_path / "inv_assets.blend")
 
     pb = select_playbook("city district", explicit_id="environment_modular")
@@ -545,6 +550,7 @@ def test_stage_gate_invalidation_on_stage_rerun(tmp_path: Path):
                     "asset_collection_name": "asset::modular_building",
                     "lamp_count_per_axis": 2,
                 },
+                render_inspect_mode="hero_shot",
             )
         ],
         runner=runner,
@@ -552,15 +558,29 @@ def test_stage_gate_invalidation_on_stage_rerun(tmp_path: Path):
     ).ok
     assert fsm.stage_statuses["ASSEMBLY_DETAILING"] == "PASSED"
     assert fsm.current_stage == "LOOKDEV_LIGHTING"
+    assert "forge::step::inv_asm" in bpy.data.collections
+    old_asm_pngs = list(fsm._stage_inspect_images["ASSEMBLY_DETAILING"])
+    assert len(old_asm_pngs) == 1
+    assert old_asm_pngs[0] in fsm._collected_inspect_images
 
-    # Re-run BLOCKOUT (stage k=1) -> ASSEMBLY_DETAILING (k=2) must reset to PENDING
+    # Re-run BLOCKOUT (stage k=1) with a regular (non-forge_ground) mesh + ground pad:
+    # stale ASSEMBLY_DETAILING collection must be removed so it causes ZERO false clipping,
+    # and stale ASSEMBLY_DETAILING PNGs must be cleared from inspection history.
     r2_again = fsm.run_stage(
         "BLOCKOUT",
-        [StepSpec(step_id="inv_blk", cartridge_dir=blockout_dir, params={"span_m": 40.0})],
+        [
+            StepSpec(step_id="inv_blk", cartridge_dir=blockout_dir, params={"span_m": 40.0}),
+            StepSpec(step_id="inv_blk_box", cartridge_dir=box_dir, depends_on=("inv_blk",)),
+        ],
         runner=runner,
         bpy_mod=bpy,
     )
-    assert r2_again.ok is True
+    assert r2_again.ok is True, r2_again.gate_errors
+    assert "forge::step::inv_asm" not in bpy.data.collections
+    assert fsm._stage_collections["ASSEMBLY_DETAILING"] == []
+    assert fsm._stage_inspect_images["ASSEMBLY_DETAILING"] == []
+    for old_png in old_asm_pngs:
+        assert old_png not in fsm._collected_inspect_images
     assert fsm.stage_statuses["BLOCKOUT"] == "PASSED"
     assert fsm.stage_statuses["ASSEMBLY_DETAILING"] == "PENDING"
     assert fsm.stage_statuses["LOOKDEV_LIGHTING"] == "PENDING"
@@ -681,27 +701,27 @@ def test_stage_gate_hero_prop_playbook(tmp_path: Path):
         bpy_mod=bpy,
     ).ok
 
-    # ASSEMBLY_DETAILING with 6-poly cube (< 24 polys) -> MUST FAIL
+    # ASSEMBLY_DETAILING with 6-poly cube (< 24 polys) -> MUST FAIL (auto-replaces BLOCKOUT via playbook)
     r_fail = fsm.run_stage(
         "ASSEMBLY_DETAILING",
         [StepSpec(step_id="hp_lowpoly", cartridge_dir=sloppy_dir)],
         runner=runner,
         bpy_mod=bpy,
-        clear_previous_stage_collections=True,
     )
     assert r_fail.ok is False
     assert any("min_polys" in e for e in r_fail.gate_errors), r_fail.gate_errors
     assert "hp_lowpoly_slop_cube" not in bpy.data.objects
+    assert "forge::step::hp_blk" in bpy.data.collections
 
-    # ASSEMBLY_DETAILING with wooden_crate_v1 (>= 24 polys) -> MUST PASS
+    # ASSEMBLY_DETAILING with wooden_crate_v1 (>= 24 polys) -> MUST PASS and auto-replace BLOCKOUT
     r_pass = fsm.run_stage(
         "ASSEMBLY_DETAILING",
         [StepSpec(step_id="hp_crate", cartridge_dir=LIB_DIR / "wooden_crate_v1", params={"size_m": 1.2, "slat_count": 4})],
         runner=runner,
         bpy_mod=bpy,
-        clear_previous_stage_collections=True,
     )
     assert r_pass.ok is True, r_pass.gate_errors
+    assert "forge::step::hp_blk" not in bpy.data.collections
     assert r_pass.gate_metrics["total_polys"] >= 24
     assert fsm.current_stage == "LOOKDEV_LIGHTING"
 
@@ -745,15 +765,15 @@ def test_stage_gate_parametric_cad_playbook(tmp_path: Path):
     )
     assert r_blk.ok is True, r_blk.gate_errors
 
-    # ASSEMBLY_DETAILING with subdivided watertight manifold mesh (>= 12 polys) -> MUST PASS
+    # ASSEMBLY_DETAILING with subdivided watertight manifold mesh (>= 12 polys) -> MUST PASS and auto-replace BLOCKOUT
     r_asm = fsm.run_stage(
         "ASSEMBLY_DETAILING",
         [StepSpec(step_id="cad_asm_ok", cartridge_dir=watertight_dir, params={"subdiv": 1})],
         runner=runner,
         bpy_mod=bpy,
-        clear_previous_stage_collections=True,
     )
     assert r_asm.ok is True, r_asm.gate_errors
+    assert "forge::step::cad_blk_ok" not in bpy.data.collections
     assert r_asm.gate_metrics["total_polys"] >= 12
     assert fsm.current_stage == "LOOKDEV_LIGHTING"
 
@@ -995,3 +1015,173 @@ def test_stage_gate_e2e_five_stage_district(tmp_path: Path):
             assert any(m is not None for m in mesh.materials), (
                 f"Final .blend primary mesh {owner_name!r} ({mesh.name!r}) has no material"
             )
+
+
+def test_stage_gate_lookdev_cycles_cpu_respects_scene_lighting(tmp_path: Path):
+    """Live Cycles CPU LookDev test: sky_lookdev_v1 suppresses fallback sun, renders non-flat PNG using sky World."""
+    forge_dir = tmp_path / ".forge"
+    sloppy_dir = _write_sloppy_cube_cartridge(tmp_path / "cyc_blk")
+
+    pb = select_playbook("Detailed wooden crate hero prop", explicit_id="hero_prop")
+    fsm = StageGateMachine(forge_dir, playbook=pb)
+    runner = ForgeRunner(forge_dir=forge_dir, python_executable=sys.executable)
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    assert fsm.run_stage(
+        "PLAN_BUDGET",
+        [StepSpec(step_id="cyc_plan", cartridge_dir=LIB_DIR / "bom_manifest_v1", params={"district_name": "cycles_ld"})],
+        runner=runner,
+        bpy_mod=bpy,
+    ).ok
+    assert fsm.run_stage(
+        "BLOCKOUT",
+        [StepSpec(step_id="cyc_blk", cartridge_dir=sloppy_dir)],
+        runner=runner,
+        bpy_mod=bpy,
+    ).ok
+    assert fsm.run_stage(
+        "ASSEMBLY_DETAILING",
+        [StepSpec(step_id="cyc_crate", cartridge_dir=LIB_DIR / "wooden_crate_v1", params={"size_m": 1.2, "slat_count": 4})],
+        runner=runner,
+        bpy_mod=bpy,
+    ).ok
+
+    rec_lookdev = fsm.run_stage(
+        "LOOKDEV_LIGHTING",
+        [
+            StepSpec(
+                step_id="cycles_sky",
+                cartridge_dir=LIB_DIR / "sky_lookdev_v1",
+                params={
+                    "sun_elevation_deg": 32.0,
+                    "sun_rotation_deg": 45.0,
+                    "sky_strength": 0.8,
+                    "key_sun_energy": 3.0,
+                    "exposure": 0.1,
+                },
+            )
+        ],
+        runner=runner,
+        bpy_mod=bpy,
+        vlm_critic=heuristic_visual_critic,
+        inspect_mode="hero_shot",
+        render_engine="CYCLES",
+        render_resolution=(128, 128),
+        render_samples=4,
+    )
+    assert rec_lookdev.ok is True, rec_lookdev.gate_errors
+    assert rec_lookdev.inspect_result is not None
+    assert rec_lookdev.inspect_result.engine == "CYCLES"
+    assert rec_lookdev.inspect_result.added_fallback_light is False
+    assert "__omniforge_inspect_sun" not in bpy.data.objects
+    assert "__omniforge_inspect_sun" not in bpy.data.lights
+    assert bpy.context.scene.world is not None
+    assert bpy.context.scene.world.name == "cycles_sky_sky_world"
+    assert any(n.bl_idname == "ShaderNodeTexSky" for n in bpy.context.scene.world.node_tree.nodes)
+    assert rec_lookdev.gate_metrics["world_lighting"] == "ShaderNodeTexSky"
+
+    assert len(rec_lookdev.inspect_result.image_paths) == 1
+    png_path = rec_lookdev.inspect_result.image_paths[0]
+    assert png_path.is_file() and png_path.stat().st_size > 0
+    assert _png_dimensions(png_path) == (128, 128)
+    stats = _decode_png_stats(png_path)
+    assert stats["luma_std"] >= 0.005, stats
+    assert rec_lookdev.vlm_verdict is not None and rec_lookdev.vlm_verdict.passed is True
+
+    # Verify unlit scene DOES get fallback sun automatically (and respects explicit add_fallback_light=False)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    m = bpy.data.meshes.new("unlit_cube_mesh")
+    bm.to_mesh(m)
+    bm.free()
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("unlit_cube", m))
+
+    res_auto = render_inspect(
+        tmp_path / "unlit_auto",
+        mode="hero_shot",
+        engine="BLENDER_WORKBENCH",
+        resolution=(64, 64),
+        bpy_mod=bpy,
+    )
+    assert res_auto.added_fallback_light is True
+    assert "__omniforge_inspect_sun" not in bpy.data.objects
+
+    res_disabled = render_inspect(
+        tmp_path / "unlit_disabled",
+        mode="hero_shot",
+        engine="BLENDER_WORKBENCH",
+        resolution=(64, 64),
+        add_fallback_light=False,
+        bpy_mod=bpy,
+    )
+    assert res_disabled.added_fallback_light is False
+
+
+def test_stage_gate_polish_export_rejects_empty_export(tmp_path: Path):
+    """POLISH_EXPORT must fail-closed (ok=False) when called with zero steps and no blend/glb export paths."""
+    forge_dir = tmp_path / ".forge"
+    watertight_dir = _write_watertight_cad_cartridge(tmp_path / "pe_solid")
+
+    pb = select_playbook("Watertight printable CAD bracket", explicit_id="parametric_cad")
+    fsm = StageGateMachine(forge_dir, playbook=pb)
+    runner = ForgeRunner(forge_dir=forge_dir, python_executable=sys.executable)
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    assert fsm.run_stage(
+        "PLAN_BUDGET",
+        [StepSpec(step_id="pe_plan", cartridge_dir=LIB_DIR / "bom_manifest_v1", params={"district_name": "pe_test"})],
+        runner=runner,
+        bpy_mod=bpy,
+    ).ok
+    assert fsm.run_stage(
+        "BLOCKOUT",
+        [StepSpec(step_id="pe_blk", cartridge_dir=watertight_dir, params={"subdiv": 0})],
+        runner=runner,
+        bpy_mod=bpy,
+    ).ok
+    assert fsm.run_stage(
+        "ASSEMBLY_DETAILING",
+        [StepSpec(step_id="pe_asm", cartridge_dir=watertight_dir, params={"subdiv": 1})],
+        runner=runner,
+        bpy_mod=bpy,
+    ).ok
+    assert fsm.run_stage(
+        "LOOKDEV_LIGHTING",
+        [],
+        runner=runner,
+        bpy_mod=bpy,
+        inspect_mode="hero_shot",
+        render_engine="BLENDER_WORKBENCH",
+        render_resolution=(64, 64),
+    ).ok
+
+    # Empty POLISH_EXPORT -> MUST FAIL-CLOSED
+    rec_empty = fsm.run_stage(
+        "POLISH_EXPORT",
+        [],
+        runner=runner,
+        bpy_mod=bpy,
+        save_final_blend_path=None,
+        export_scene_glb_path=None,
+    )
+    assert rec_empty.ok is False
+    assert fsm.stage_statuses["POLISH_EXPORT"] == "FAILED"
+    assert any("POLISH_EXPORT" in e for e in rec_empty.gate_errors), rec_empty.gate_errors
+    assert rec_empty.approval_gate_path is None
+
+    # Providing an actual export target succeeds
+    final_blend = forge_dir / "pe_final.blend"
+    rec_ok = fsm.run_stage(
+        "POLISH_EXPORT",
+        [],
+        runner=runner,
+        bpy_mod=bpy,
+        save_final_blend_path=final_blend,
+        export_scene_glb_path=None,
+    )
+    assert rec_ok.ok is True, rec_ok.gate_errors
+    assert fsm.stage_statuses["POLISH_EXPORT"] == "PASSED"
+    assert final_blend.is_file() and final_blend.stat().st_size > 0

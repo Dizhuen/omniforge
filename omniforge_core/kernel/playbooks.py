@@ -22,11 +22,10 @@ STAGE_ORDER: tuple[str, ...] = (
 DEFAULT_PLAYBOOKS_DIR = Path(__file__).resolve().parents[2] / "playbooks"
 
 _TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
-_SHORT_KW_ALLOWED_SUFFIXES = frozenset(
+_EN_KW_ALLOWED_SUFFIXES = frozenset({"", "s", "es"})
+_RU_KW_ALLOWED_SUFFIXES = frozenset(
     {
         "",
-        "s",
-        "es",
         "а",
         "я",
         "у",
@@ -34,16 +33,43 @@ _SHORT_KW_ALLOWED_SUFFIXES = frozenset(
         "е",
         "и",
         "ы",
+        "ь",
         "ой",
         "ей",
         "ом",
         "ем",
+        "ём",
         "ов",
         "ев",
         "ам",
         "ям",
         "ах",
         "ях",
+        "ами",
+        "ями",
+        "ью",
+        "ие",
+        "ия",
+        "ии",
+        "ию",
+        "ием",
+        "ный",
+        "ная",
+        "ное",
+        "ные",
+        "ного",
+        "ной",
+        "ном",
+        "ную",
+        "ными",
+        "ский",
+        "ская",
+        "ское",
+        "ские",
+        "ской",
+        "ского",
+        "ском",
+        "скую",
     }
 )
 
@@ -222,15 +248,14 @@ def load_all_playbooks(playbooks_dir: str | Path | None = None) -> dict[str, Pla
 
 
 def _keyword_matches(kw: str, haystack: str, tokens: list[str]) -> bool:
-    """Match a keyword against tokenized text without false substring hits on short words."""
+    """Match a keyword against tokenized text using exact match or bounded language-aware inflections."""
     if " " in kw:
         return re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", haystack) is not None
-    if len(kw) <= 4:
-        for tok in tokens:
-            if tok.startswith(kw) and tok[len(kw) :] in _SHORT_KW_ALLOWED_SUFFIXES:
-                return True
-        return False
-    return any(tok.startswith(kw) for tok in tokens)
+    allowed_suffixes = _EN_KW_ALLOWED_SUFFIXES if kw.isascii() else _RU_KW_ALLOWED_SUFFIXES
+    for tok in tokens:
+        if tok.startswith(kw) and tok[len(kw) :] in allowed_suffixes:
+            return True
+    return False
 
 
 def select_playbook(

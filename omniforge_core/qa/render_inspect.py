@@ -26,6 +26,7 @@ class RenderInspectResult:
     muted_output_nodes: int
     hidden_helper_objects: int
     contact_sheet_path: Path | None = None
+    added_fallback_light: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,36 @@ class _SceneBounds:
     struct_radius: float
     struct_min_xyz: tuple[float, float, float]
     struct_max_xyz: tuple[float, float, float]
+
+
+def _scene_has_visible_lighting(scene) -> bool:
+    """Return True if the scene already has a visible LIGHT (energy > 0) or active World Sky/Background."""
+    for obj in scene.objects:
+        if obj.type != "LIGHT":
+            continue
+        if bool(getattr(obj, "hide_render", False)):
+            continue
+        if obj.data is not None and float(getattr(obj.data, "energy", 0.0)) > 0.0:
+            return True
+
+    world = getattr(scene, "world", None)
+    if world is not None:
+        nt = getattr(world, "node_tree", None)
+        if nt is not None:
+            for node in nt.nodes:
+                if node.bl_idname == "ShaderNodeTexSky":
+                    return True
+                if node.bl_idname == "ShaderNodeBackground":
+                    strength_inp = node.inputs.get("Strength")
+                    strength = float(strength_inp.default_value) if strength_inp is not None else 0.0
+                    if strength > 0.0:
+                        return True
+        else:
+            col = getattr(world, "color", None)
+            if col is not None and max(float(c) for c in col) > 0.0:
+                return True
+
+    return False
 
 
 def _compute_scene_bounds_detailed(objects: Iterable, default_ground_z: float = 0.0) -> _SceneBounds:
@@ -217,6 +248,7 @@ def render_inspect(
     target_collection=None,
     ground_z: float = 0.0,
     save_contact_sheet: bool = False,
+    add_fallback_light: bool | None = None,
     bpy_mod=None,
 ) -> RenderInspectResult:
     """Render kernel-controlled inspection views of the active scene or collection."""
@@ -252,11 +284,19 @@ def render_inspect(
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
 
-    light_data = bpy_mod.data.lights.new("__omniforge_inspect_sun", type="SUN")
-    light_data.energy = 3.0
-    light_obj = bpy_mod.data.objects.new("__omniforge_inspect_sun", light_data)
-    light_obj.rotation_euler = (math.radians(45.0), math.radians(15.0), math.radians(35.0))
-    scene.collection.objects.link(light_obj)
+    need_fallback_light = (
+        bool(add_fallback_light)
+        if add_fallback_light is not None
+        else (not _scene_has_visible_lighting(scene))
+    )
+    light_data = None
+    light_obj = None
+    if need_fallback_light:
+        light_data = bpy_mod.data.lights.new("__omniforge_inspect_sun", type="SUN")
+        light_data.energy = 3.0
+        light_obj = bpy_mod.data.objects.new("__omniforge_inspect_sun", light_data)
+        light_obj.rotation_euler = (math.radians(45.0), math.radians(15.0), math.radians(35.0))
+        scene.collection.objects.link(light_obj)
 
     rendered_paths: list[Path] = []
     muted_count = 0
@@ -296,8 +336,10 @@ def render_inspect(
 
         bpy_mod.data.objects.remove(cam_obj, do_unlink=True)
         bpy_mod.data.cameras.remove(cam_data)
-        bpy_mod.data.objects.remove(light_obj, do_unlink=True)
-        bpy_mod.data.lights.remove(light_data)
+        if light_obj is not None:
+            bpy_mod.data.objects.remove(light_obj, do_unlink=True)
+        if light_data is not None:
+            bpy_mod.data.lights.remove(light_data)
         purge_orphans(bpy_mod=bpy_mod)
 
     contact_sheet_path: Path | None = None
@@ -316,4 +358,5 @@ def render_inspect(
         muted_output_nodes=muted_count,
         hidden_helper_objects=len(hidden_prev),
         contact_sheet_path=contact_sheet_path,
+        added_fallback_light=need_fallback_light,
     )
