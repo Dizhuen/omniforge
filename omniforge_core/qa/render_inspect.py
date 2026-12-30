@@ -525,6 +525,20 @@ def render_inspect(
         if has_cycles and hasattr(scene.cycles, "denoising_input_passes")
         else None
     )
+    has_wb_shading = hasattr(scene, "display") and hasattr(scene.display, "shading")
+    wb_shading = scene.display.shading if has_wb_shading else None
+    prev_wb_light = str(getattr(wb_shading, "light", "STUDIO")) if wb_shading is not None else None
+    prev_wb_color_type = str(getattr(wb_shading, "color_type", "MATERIAL")) if wb_shading is not None else None
+    prev_wb_single_color = (
+        tuple(float(c) for c in wb_shading.single_color)
+        if wb_shading is not None and hasattr(wb_shading, "single_color")
+        else None
+    )
+    prev_wb_show_cavity = (
+        bool(getattr(wb_shading, "show_cavity", False))
+        if wb_shading is not None and hasattr(wb_shading, "show_cavity")
+        else None
+    )
 
     objs_scope = list(target_collection.all_objects) if target_collection is not None else list(scene.objects)
     bounds = _compute_scene_bounds_detailed(objs_scope, default_ground_z=ground_z)
@@ -593,11 +607,26 @@ def render_inspect(
         with muted_file_output_nodes(scene, bpy_mod=bpy_mod) as muted_nodes:
             muted_count = len(muted_nodes)
             for m in modes:
+                is_clay_mode = bool(clay_override) or (m == "clay_4view")
                 if view_layer is not None:
-                    if clay_override or m == "clay_4view":
-                        view_layer.material_override = clay_mat
+                    view_layer.material_override = clay_mat if is_clay_mode else prev_material_override
+                if wb_shading is not None and engine == "BLENDER_WORKBENCH":
+                    if is_clay_mode:
+                        wb_shading.light = "STUDIO"
+                        wb_shading.color_type = "SINGLE"
+                        if hasattr(wb_shading, "single_color"):
+                            wb_shading.single_color = (0.48, 0.48, 0.48)
+                        if hasattr(wb_shading, "show_cavity"):
+                            wb_shading.show_cavity = True
                     else:
-                        view_layer.material_override = prev_material_override
+                        if prev_wb_light is not None:
+                            wb_shading.light = prev_wb_light
+                        if prev_wb_color_type is not None:
+                            wb_shading.color_type = prev_wb_color_type
+                        if prev_wb_single_color is not None and hasattr(wb_shading, "single_color"):
+                            wb_shading.single_color = prev_wb_single_color
+                        if prev_wb_show_cavity is not None and hasattr(wb_shading, "show_cavity"):
+                            wb_shading.show_cavity = prev_wb_show_cavity
 
                 for view_name, cam_pos, target_xyz, lens_mm in _camera_views(
                     m,
@@ -614,6 +643,15 @@ def render_inspect(
                     bpy_mod.ops.render.render(write_still=True)
                     rendered_paths.append(img_path)
     finally:
+        if wb_shading is not None:
+            if prev_wb_light is not None:
+                wb_shading.light = prev_wb_light
+            if prev_wb_color_type is not None:
+                wb_shading.color_type = prev_wb_color_type
+            if prev_wb_single_color is not None and hasattr(wb_shading, "single_color"):
+                wb_shading.single_color = prev_wb_single_color
+            if prev_wb_show_cavity is not None and hasattr(wb_shading, "show_cavity"):
+                wb_shading.show_cavity = prev_wb_show_cavity
         if view_layer is not None:
             view_layer.material_override = prev_material_override
         scene.camera = prev_cam

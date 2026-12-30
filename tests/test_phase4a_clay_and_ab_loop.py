@@ -441,3 +441,79 @@ def test_mcp_and_cli_inspect_clay_macro_and_forge_pbr_subprocess(tmp_path: Path)
     pbr_body = json.loads(pbr_res["content"][0]["text"])
     assert pbr_body["ok"] is True
     assert Path(pbr_body["pbr_pack"]["normal_path"]).is_file()
+
+
+def test_clay_4view_differs_from_orbit_and_is_neutral_grey_on_workbench_and_cycles(tmp_path: Path):
+    """Bright red cube must render visibly different and neutral grey in clay_4view on both engines."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    mesh = bpy.data.meshes.new("RedCubeMesh")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2.0)
+    bm.to_mesh(mesh)
+    bm.free()
+    cube = bpy.data.objects.new("RedCube", mesh)
+    cube.location = (0.0, 0.0, 1.0)
+    cube.color = (0.95, 0.05, 0.05, 1.0)
+
+    red_mat = bpy.data.materials.new("BrightRedMat")
+    red_mat.diffuse_color = (0.95, 0.05, 0.05, 1.0)
+    bsdf = next(n for n in red_mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (0.95, 0.05, 0.05, 1.0)
+    cube.data.materials.append(red_mat)
+    bpy.context.scene.collection.objects.link(cube)
+    bpy.context.view_layer.update()
+
+    scene = bpy.context.scene
+    shading = scene.display.shading
+    shading.light = "FLAT"
+    shading.color_type = "OBJECT"
+    shading.single_color = (0.12, 0.34, 0.56)
+    shading.show_cavity = False
+
+    prev_light = str(shading.light)
+    prev_color_type = str(shading.color_type)
+    prev_single_color = tuple(float(c) for c in shading.single_color)
+    prev_show_cavity = bool(shading.show_cavity)
+
+    # Check both BLENDER_WORKBENCH and CYCLES
+    for engine in ("BLENDER_WORKBENCH", "CYCLES"):
+        res_color = render_inspect(
+            tmp_path / f"color_{engine}",
+            mode="orbit_4view",
+            engine=engine,
+            resolution=(128, 128),
+            samples=8,
+            bpy_mod=bpy,
+        )
+        res_clay = render_inspect(
+            tmp_path / f"clay_{engine}",
+            mode="clay_4view",
+            engine=engine,
+            resolution=(128, 128),
+            samples=8,
+            bpy_mod=bpy,
+        )
+
+        # Verify state restoration
+        assert scene.view_layers[0].material_override is None
+        assert str(shading.light) == prev_light
+        assert str(shading.color_type) == prev_color_type
+        assert np.allclose(tuple(shading.single_color), prev_single_color, atol=1e-4)
+        assert bool(shading.show_cavity) == prev_show_cavity
+
+        img_color = read_png_rgba(res_color.image_paths[0])[:, :, :3]
+        img_clay = read_png_rgba(res_clay.image_paths[0])[:, :, :3]
+
+        mean_abs_diff = float(np.mean(np.abs(img_color - img_clay)))
+        assert mean_abs_diff > 0.05, f"{engine}: clay vs color mean_abs_diff={mean_abs_diff:.4f} <= 0.05"
+
+        # Object pixels: strongly red in color render (R - G > 0.2)
+        obj_mask = (img_color[:, :, 0] - img_color[:, :, 1]) > 0.2
+        assert int(np.sum(obj_mask)) > 50, f"{engine}: expected >50 red object pixels"
+        obj_clay = img_clay[obj_mask]
+        mean_r = float(np.mean(obj_clay[:, 0]))
+        mean_g = float(np.mean(obj_clay[:, 1]))
+        mean_b = float(np.mean(obj_clay[:, 2]))
+        assert abs(mean_r - mean_g) < 0.03, f"{engine}: clay not neutral grey R={mean_r:.4f}, G={mean_g:.4f}"
+        assert abs(mean_r - mean_b) < 0.03, f"{engine}: clay not neutral grey R={mean_r:.4f}, B={mean_b:.4f}"
+        print(f"[CLAY_METRIC] {engine}: mean_abs_diff={mean_abs_diff:.4f}, RGB=({mean_r:.4f}, {mean_g:.4f}, {mean_b:.4f}), obj_px={int(np.sum(obj_mask))}")

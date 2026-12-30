@@ -336,7 +336,8 @@ def _synthesize_normal_map(height: np.ndarray, normal_strength: float = 2.0) -> 
 
     strength = float(normal_strength)
     nx = -dx * strength
-    ny = -dy * strength
+    # Top-to-bottom buffer: dy > 0 means height rises downward, so OpenGL +Y normal points upward (+dy)
+    ny = dy * strength
     nz = np.ones_like(h, dtype=np.float32)
 
     inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
@@ -526,12 +527,45 @@ def extract_alpha_cutout(
     alpha[dist >= hi] = 1.0
 
     if despill:
-        opaque_mask = alpha >= 0.95
+        opaque_mask = alpha >= 0.98
+        if not np.any(opaque_mask):
+            opaque_mask = alpha >= 0.95
         if np.any(opaque_mask):
-            dilated_fg = _dilate_foreground_rgb(rgb, opaque_mask, passes=4)
-            edge_mask = alpha < 0.95
-            blend = alpha[edge_mask, None]
-            rgb[edge_mask] = np.clip(blend * rgb[edge_mask] + (1.0 - blend) * dilated_fg[edge_mask], 0.0, 1.0)
+            # Prefer strictly interior opaque pixels (eroded 2px) so dilation does not seed from fringe pixels
+            seed_mask = opaque_mask.copy()
+            for _ in range(2):
+                eroded = seed_mask.copy()
+                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    shifted = np.roll(np.roll(seed_mask, dy, axis=0), dx, axis=1)
+                    if dy == 1:
+                        shifted[0, :] = seed_mask[0, :]
+                    elif dy == -1:
+                        shifted[-1, :] = seed_mask[-1, :]
+                    if dx == 1:
+                        shifted[:, 0] = seed_mask[:, 0]
+                    elif dx == -1:
+                        shifted[:, -1] = seed_mask[:, -1]
+                    eroded &= shifted
+                if np.any(eroded):
+                    seed_mask = eroded
+                else:
+                    break
+
+            dilated_fg = _dilate_foreground_rgb(rgb, seed_mask, passes=10)
+            edge_mask = (alpha > 0.0) & (alpha < 0.98)
+            transparent_mask = alpha <= 0.01
+
+            unmatted = np.clip(
+                (rgb - (1.0 - alpha[:, :, None]) * detected_bg[None, None, :])
+                / np.maximum(alpha[:, :, None], 0.25),
+                0.0,
+                1.0,
+            )
+            # Below 0.85 alpha use dilated foreground cleanly; smoothly blend into unmatted over [0.85, 0.98]
+            w_unmat = np.clip((alpha - 0.85) / (0.98 - 0.85), 0.0, 1.0)[:, :, None]
+            decontaminated = (1.0 - w_unmat) * dilated_fg + w_unmat * unmatted
+            rgb[edge_mask] = np.clip(decontaminated[edge_mask], 0.0, 1.0)
+            rgb[transparent_mask] = np.clip(dilated_fg[transparent_mask], 0.0, 1.0)
 
     out_rgba = np.concatenate([rgb, alpha[:, :, None]], axis=-1).astype(np.float32)
     out_path = write_png_rgba(output_png_path, out_rgba)

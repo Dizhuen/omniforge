@@ -285,3 +285,70 @@ def test_cli_forge_pbr_and_mcp_forge_pbr_e2e(tmp_path: Path):
     assert tool_body["ok"] is True
     assert Path(tool_body["pbr_pack"]["albedo_path"]).is_file()
     assert Path(tool_body["alpha_cutout"]["output_path"]).is_file()
+
+
+def test_normal_map_opengl_plus_y_on_gaussian_bump(tmp_path: Path):
+    """Convex 2D Gaussian bump must yield OpenGL +Y tangent-space normals."""
+    size = 129
+    cy = cx = size // 2
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    sigma = 18.0
+    bump = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma * sigma)).astype(np.float32)
+    rgba = np.stack([bump, bump, bump, np.ones_like(bump)], axis=-1)
+    src_png = write_png_rgba(tmp_path / "gaussian_bump.png", rgba)
+
+    pack = synthesize_pbr_pack(src_png, tmp_path / "bump_out", make_tileable=False, normal_strength=10.0)
+    nmap = read_png_rgba(pack.normal_path)[:, :, :3]
+
+    offset = 12
+    top_g = float(nmap[cy - offset, cx, 1])
+    bot_g = float(nmap[cy + offset, cx, 1])
+    left_r = float(nmap[cy, cx - offset, 0])
+    right_r = float(nmap[cy, cx + offset, 0])
+    peak = nmap[cy, cx]
+
+    assert top_g > 0.55, f"Top slope (+Y) G={top_g:.4f} <= 0.55"
+    assert bot_g < 0.45, f"Bottom slope (-Y) G={bot_g:.4f} >= 0.45"
+    assert left_r < 0.45, f"Left slope (-X) R={left_r:.4f} >= 0.45"
+    assert right_r > 0.55, f"Right slope (+X) R={right_r:.4f} <= 0.55"
+    assert np.allclose(peak, [0.5, 0.5, 1.0], atol=0.02), f"Peak normal={peak}"
+
+    # Verify all vectors have unit length within [0.98, 1.02]
+    vec = nmap * 2.0 - 1.0
+    lengths = np.linalg.norm(vec, axis=-1)
+    assert float(np.min(lengths)) >= 0.98 and float(np.max(lengths)) <= 1.02, (
+        f"Normal lengths out of [0.98, 1.02]: min={float(np.min(lengths)):.4f}, max={float(np.max(lengths)):.4f}"
+    )
+    print(f"[NORMAL_METRIC] top_G={top_g:.4f}, bot_G={bot_g:.4f}, left_R={left_r:.4f}, right_R={right_r:.4f}, peak={peak.round(4).tolist()}")
+
+
+def test_extract_alpha_cutout_despill_reduces_halo_by_70_percent(tmp_path: Path):
+    """Edge despill must reduce mean RGB distance to true foreground on semi-transparent edge pixels by >=70%."""
+    size = 96
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    dist = np.sqrt((xx - size * 0.5) ** 2 + (yy - size * 0.5) ** 2)
+
+    fg_rgb = np.array([0.10, 0.62, 0.16], dtype=np.float32)
+    bg_rgb = np.array([1.00, 1.00, 1.00], dtype=np.float32)
+
+    # Smooth anti-aliased disc coverage over a 5px transition band
+    cov = np.clip((26.0 - dist) / 5.0, 0.0, 1.0).astype(np.float32)
+    rgb = cov[:, :, None] * fg_rgb[None, None, :] + (1.0 - cov[:, :, None]) * bg_rgb[None, None, :]
+    rgba = np.concatenate([rgb, np.ones((size, size, 1), dtype=np.float32)], axis=-1)
+    src_png = write_png_rgba(tmp_path / "aa_disc.png", rgba)
+
+    out_no = tmp_path / "cut_no_despill.png"
+    out_yes = tmp_path / "cut_despill.png"
+    extract_alpha_cutout(src_png, out_no, bg_color=(1.0, 1.0, 1.0), threshold=0.45, feather=0.35, despill=False)
+    extract_alpha_cutout(src_png, out_yes, bg_color=(1.0, 1.0, 1.0), threshold=0.45, feather=0.35, despill=True)
+
+    arr_no = read_png_rgba(out_no)
+    arr_yes = read_png_rgba(out_yes)
+    edge_mask = (arr_yes[:, :, 3] > 0.05) & (arr_yes[:, :, 3] < 0.95)
+    assert int(np.sum(edge_mask)) > 50
+
+    dist_no = float(np.mean(np.linalg.norm(arr_no[edge_mask, :3] - fg_rgb[None, :], axis=-1)))
+    dist_yes = float(np.mean(np.linalg.norm(arr_yes[edge_mask, :3] - fg_rgb[None, :], axis=-1)))
+    reduction = (dist_no - dist_yes) / max(dist_no, 1e-6)
+    print(f"[DESPILL_METRIC] edge_px={int(np.sum(edge_mask))}, dist_no={dist_no:.4f}, dist_yes={dist_yes:.4f}, reduction={reduction * 100:.2f}%")
+    assert reduction >= 0.70, f"Despill halo reduction {reduction * 100:.2f}% < 70%"
