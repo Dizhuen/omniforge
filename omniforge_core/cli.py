@@ -688,6 +688,76 @@ def cmd_director_bom_order(
     }
 
 
+def cmd_ext_search(
+    query: str,
+    *,
+    cache_dir: str | Path | None = None,
+    api_base_url: str | None = None,
+    ext_type: str = "add-on",
+    blender_version: str = "5.3.1",
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Search Blender Extensions API v1 with compatibility filtering and relevance ranking."""
+    from .extensions.hunter import DEFAULT_EXTENSIONS_API_URL, ExtensionHunter
+
+    cdir = Path(cache_dir).resolve() if cache_dir else (Path.cwd() / ".forge" / "extensions_cache")
+    hunter = ExtensionHunter(
+        cdir,
+        api_base_url=api_base_url or DEFAULT_EXTENSIONS_API_URL,
+    )
+    candidates = hunter.search(
+        query,
+        ext_type=ext_type,
+        blender_version=blender_version,
+        limit=int(limit),
+    )
+    return {
+        "ok": True,
+        "query": query,
+        "ext_type": ext_type,
+        "blender_version": blender_version,
+        "count": len(candidates),
+        "candidates": [c.to_dict() for c in candidates],
+    }
+
+
+def cmd_ext_inspect(zip_path: str | Path) -> dict[str, Any]:
+    """Run pure-AST + tomllib static introspection on a quarantined extension ZIP."""
+    from .extensions.introspector import introspect_extension_zip
+
+    report = introspect_extension_zip(zip_path)
+    return {
+        "ok": True,
+        "report": report.to_dict(),
+    }
+
+
+def cmd_ext_smoke(
+    zip_path: str | Path,
+    workspace: str | Path,
+    *,
+    operator_idname: str | None = None,
+    operator_kwargs: dict[str, Any] | None = None,
+    auto_patch_53: bool = True,
+    timeout_sec: float = 30.0,
+) -> dict[str, Any]:
+    """Run isolated Blender 5.3.1 quarantine smoke test on an extension ZIP."""
+    from .extensions.sandbox_smoke import smoke_test_extension_in_worker
+
+    result = smoke_test_extension_in_worker(
+        zip_path,
+        workspace,
+        operator_idname=operator_idname,
+        operator_kwargs=operator_kwargs,
+        auto_patch_53=auto_patch_53,
+        timeout_sec=float(timeout_sec),
+    )
+    return {
+        "ok": result.ok,
+        "result": result.to_dict(),
+    }
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -796,6 +866,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dbom.add_argument("--workspace", required=True)
     p_dbom.add_argument("--repo-root", default=None)
 
+    p_esearch = sub.add_parser("ext-search", help="Search Blender Extensions API v1 for 5.3.1-compatible extensions")
+    p_esearch.add_argument("--query", required=True)
+    p_esearch.add_argument("--cache-dir", default=None)
+    p_esearch.add_argument("--api-base-url", default=None)
+    p_esearch.add_argument("--ext-type", default="add-on")
+    p_esearch.add_argument("--blender-version", default="5.3.1")
+    p_esearch.add_argument("--limit", type=int, default=10)
+
+    p_einsp = sub.add_parser("ext-inspect", help="Pure-AST static introspection of a Blender Extension ZIP")
+    p_einsp.add_argument("--zip", required=True)
+
+    p_esmoke = sub.add_parser("ext-smoke", help="Isolated Blender 5.3.1 quarantine smoke test for an Extension ZIP")
+    p_esmoke.add_argument("--zip", required=True)
+    p_esmoke.add_argument("--workspace", required=True)
+    p_esmoke.add_argument("--operator", default=None)
+    p_esmoke.add_argument("--operator-kwargs-json", default=None)
+    p_esmoke.add_argument("--no-auto-patch-53", action="store_true")
+    p_esmoke.add_argument("--timeout-sec", type=float, default=30.0)
+
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
     p_ext.add_argument("--repo-root", default=None)
@@ -899,6 +988,34 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_director_status(args.workspace, repo_root=args.repo_root)
         elif args.command == "director-bom-order":
             res = cmd_director_bom_order(args.workspace, repo_root=args.repo_root)
+        elif args.command == "ext-search":
+            res = cmd_ext_search(
+                args.query,
+                cache_dir=args.cache_dir,
+                api_base_url=args.api_base_url,
+                ext_type=args.ext_type,
+                blender_version=args.blender_version,
+                limit=args.limit,
+            )
+        elif args.command == "ext-inspect":
+            res = cmd_ext_inspect(args.zip)
+        elif args.command == "ext-smoke":
+            op_kwargs = None
+            if args.operator_kwargs_json:
+                kw_path = Path(args.operator_kwargs_json)
+                op_kwargs = (
+                    json.loads(kw_path.read_text(encoding="utf-8"))
+                    if kw_path.is_file()
+                    else json.loads(args.operator_kwargs_json)
+                )
+            res = cmd_ext_smoke(
+                args.zip,
+                args.workspace,
+                operator_idname=args.operator,
+                operator_kwargs=op_kwargs,
+                auto_patch_53=not bool(args.no_auto_patch_53),
+                timeout_sec=args.timeout_sec,
+            )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
         else:

@@ -213,6 +213,49 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["workspace"],
         },
     },
+    {
+        "name": "omniforge_ext_search",
+        "description": "Search Blender Extensions API v1 with Blender 5.3.1 compatibility filtering.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "cache_dir": {"type": "string"},
+                "api_base_url": {"type": "string"},
+                "ext_type": {"type": "string"},
+                "blender_version": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "omniforge_ext_inspect",
+        "description": "Run pure-AST + tomllib static introspection on a quarantined Blender Extension ZIP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "zip_path": {"type": "string"},
+            },
+            "required": ["zip_path"],
+        },
+    },
+    {
+        "name": "omniforge_ext_smoke",
+        "description": "Run an isolated Blender 5.3.1 quarantine smoke test for a Blender Extension ZIP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "zip_path": {"type": "string"},
+                "workspace": {"type": "string"},
+                "operator_idname": {"type": "string"},
+                "operator_kwargs": {"type": "object"},
+                "auto_patch_53": {"type": "boolean"},
+                "timeout_sec": {"type": "number"},
+            },
+            "required": ["zip_path", "workspace"],
+        },
+    },
 ]
 
 
@@ -312,6 +355,26 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return cli.cmd_director_bom_order(
             workspace=arguments["workspace"],
             repo_root=arguments.get("repo_root"),
+        )
+    if name == "omniforge_ext_search":
+        return cli.cmd_ext_search(
+            query=arguments["query"],
+            cache_dir=arguments.get("cache_dir"),
+            api_base_url=arguments.get("api_base_url"),
+            ext_type=arguments.get("ext_type", "add-on"),
+            blender_version=arguments.get("blender_version", "5.3.1"),
+            limit=int(arguments.get("limit", 10)),
+        )
+    if name == "omniforge_ext_inspect":
+        return cli.cmd_ext_inspect(zip_path=arguments["zip_path"])
+    if name == "omniforge_ext_smoke":
+        return cli.cmd_ext_smoke(
+            zip_path=arguments["zip_path"],
+            workspace=arguments["workspace"],
+            operator_idname=arguments.get("operator_idname"),
+            operator_kwargs=arguments.get("operator_kwargs"),
+            auto_patch_53=bool(arguments.get("auto_patch_53", True)),
+            timeout_sec=float(arguments.get("timeout_sec", 30.0)),
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 
