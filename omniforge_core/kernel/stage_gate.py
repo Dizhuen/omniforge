@@ -291,6 +291,18 @@ def evaluate_stage_gates(
                 f"anti_slop[{stage}]: require_render_inspect failed (no rendered inspection views produced)"
             )
 
+    # 6b. Optional clay_4view inspection gate
+    if bool(anti_slop.get("require_clay_inspect", False)):
+        has_clay = (
+            inspect_result is not None
+            and len(inspect_result.image_paths) > 0
+            and (bool(getattr(inspect_result, "clay_override", False)) or "clay_4view" in str(inspect_result.mode))
+        )
+        if not has_clay:
+            errors.append(
+                f"anti_slop[{stage}]: require_clay_inspect failed (no clay_4view inspection views produced)"
+            )
+
     # 7. Mandatory VLM critic gate
     if bool(anti_slop.get("require_vlm_critic", False)):
         if vlm_verdict is None:

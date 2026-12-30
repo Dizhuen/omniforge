@@ -1,4 +1,4 @@
-"""Kernel-controlled render_inspect: cameras, framing, eye_level/street_showcase, role hiding, and File Output muting."""
+"""Kernel-controlled render_inspect: cameras, framing, clay_4view, macro_crops, eye_level/street_showcase, role hiding, and File Output muting."""
 
 from __future__ import annotations
 
@@ -16,7 +16,17 @@ from ..compat.compat_53 import (
 from .checks import compute_object_world_aabb
 from .contact_sheet import build_contact_sheet
 
-INSPECT_MODES = frozenset({"orbit_4view", "top_down", "hero_shot", "eye_level", "street_showcase"})
+INSPECT_MODES = frozenset(
+    {
+        "orbit_4view",
+        "top_down",
+        "hero_shot",
+        "eye_level",
+        "street_showcase",
+        "clay_4view",
+        "macro_crops",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +38,8 @@ class RenderInspectResult:
     hidden_helper_objects: int
     contact_sheet_path: Path | None = None
     added_fallback_light: bool = False
+    clay_override: bool = False
+
 
 VALID_DEVICE_PREFERENCES = frozenset({"AUTO", "CPU", "GPU"})
 
@@ -234,16 +246,169 @@ def _eye_level_view(bounds: _SceneBounds) -> tuple[str, tuple[float, float, floa
     span_y = max(s_max_y - s_min_y, 2.0)
 
     eye_z = bounds.ground_z + 1.7
-    # Position camera on the street corridor at pedestrian height just in front of the facades
     cam_x = scx - min(span_x * 0.08, 1.5)
     cam_y = s_min_y - max(min(span_y * 0.18, 5.0), 2.5)
     target_z = max(eye_z + 0.3, min(scz, bounds.ground_z + max(2.6, (s_max_z - bounds.ground_z) * 0.40)))
     return ("eye_level", (cam_x, cam_y, eye_z), (scx, scy, target_z), 35.0)
 
 
+def _build_clay_override_material(bpy_mod, ao_distance: float = 0.5):
+    """Create temporary neutral grey clay material with soft Ambient Occlusion crevice shading (no use_nodes=True)."""
+    mat = bpy_mod.data.materials.new(name="__omniforge_clay_mat")
+    mat.diffuse_color = (0.48, 0.48, 0.48, 1.0)
+    nt = mat.node_tree
+    if nt is not None:
+        nodes = nt.nodes
+        links = nt.links
+        bsdf = next((n for n in nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+        output = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
+        if bsdf is None:
+            bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        if output is None:
+            output = nodes.new("ShaderNodeOutputMaterial")
+        if not output.inputs["Surface"].is_linked:
+            links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+
+        bsdf.inputs["Base Color"].default_value = (0.48, 0.48, 0.48, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.62
+
+        ao = nodes.new("ShaderNodeAmbientOcclusion")
+        ao.samples = 8
+        ao.inputs["Color"].default_value = (0.48, 0.48, 0.48, 1.0)
+        ao.inputs["Distance"].default_value = max(0.15, float(ao_distance))
+
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        mix.inputs["Factor"].default_value = 0.35
+        mix.inputs["A"].default_value = (0.48, 0.48, 0.48, 1.0)
+        links.new(ao.outputs["Color"], mix.inputs["B"])
+        links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
+
+    return mat
+
+
+def _compute_macro_views(
+    objs_scope: Sequence[object],
+    bounds: _SceneBounds,
+    *,
+    focus_objects: Sequence[str] | None = None,
+    focus_points: Sequence[tuple[float, float, float]] | None = None,
+) -> list[tuple[str, tuple[float, float, float], tuple[float, float, float], float]]:
+    """Build 4 tight macro-crop camera views (65-85mm lens, 1.6-2.2x local_radius) on critical zones."""
+    from mathutils import Vector  # type: ignore
+
+    azimuths_deg = (35.0, 125.0, 215.0, 305.0)
+    elev_factors = (0.28, 0.48, 0.38, 0.52)
+    lens_mm = 75.0  # within 65-85mm macro range
+
+    targets: list[tuple[str, tuple[float, float, float], float]] = []
+
+    if focus_points:
+        local_r = max(0.25, bounds.struct_radius * 0.35)
+        for idx, pt in enumerate(focus_points):
+            targets.append((f"macro_{idx + 1}", (float(pt[0]), float(pt[1]), float(pt[2])), local_r))
+    elif focus_objects:
+        by_name = {getattr(o, "name", ""): o for o in objs_scope}
+        for idx, name in enumerate(focus_objects):
+            obj = by_name.get(str(name))
+            if obj is None:
+                continue
+            aabb = compute_object_world_aabb(obj)
+            if aabb is None:
+                continue
+            omin, omax = aabb
+            center = (
+                0.5 * (omin[0] + omax[0]),
+                0.5 * (omin[1] + omax[1]),
+                0.5 * (omin[2] + omax[2]),
+            )
+            lrad = max((Vector(omax) - Vector(omin)).length * 0.5, 0.2)
+            safe_name = "".join(c if c.isalnum() or c == "_" else "_" for c in str(name))[:20]
+            targets.append((f"macro_{idx + 1}_{safe_name}", center, lrad))
+
+    if not targets:
+        # Automatically pick 4 critical geometric zones from scene objects
+        candidates: list[tuple[object, tuple[float, float, float], tuple[float, float, float], float, int]] = []
+        for obj in objs_scope:
+            if obj.get("forge_role", "render_primary") in ("collision_proxy", "helper"):
+                continue
+            if bool(obj.get("forge_ground", False)):
+                continue
+            aabb = compute_object_world_aabb(obj)
+            if aabb is None:
+                continue
+            omin, omax = aabb
+            lrad = max((Vector(omax) - Vector(omin)).length * 0.5, 0.2)
+            polys = len(obj.data.polygons) if getattr(obj, "type", None) == "MESH" and obj.data is not None else 0
+            candidates.append((obj, omin, omax, lrad, polys))
+
+        if candidates:
+            # 1) Ground contact / lowest min_z zone
+            lowest = min(candidates, key=lambda c: c[1][2])
+            low_pt = (0.5 * (lowest[1][0] + lowest[2][0]), 0.5 * (lowest[1][1] + lowest[2][1]), lowest[1][2])
+            targets.append(("macro_1_ground_contact", low_pt, max(lowest[3] * 0.65, 0.2)))
+
+            # 2) Top silhouette / highest max_z zone
+            highest = max(candidates, key=lambda c: c[2][2])
+            high_pt = (0.5 * (highest[1][0] + highest[2][0]), 0.5 * (highest[1][1] + highest[2][1]), highest[2][2])
+            targets.append(("macro_2_top_silhouette", high_pt, max(highest[3] * 0.65, 0.2)))
+
+            # 3) Most polygon-dense object center
+            by_polys = sorted(candidates, key=lambda c: (c[4], c[3]), reverse=True)
+            dense = by_polys[0]
+            dense_pt = (
+                0.5 * (dense[1][0] + dense[2][0]),
+                0.5 * (dense[1][1] + dense[2][1]),
+                0.5 * (dense[1][2] + dense[2][2]),
+            )
+            targets.append(("macro_3_dense_detail", dense_pt, max(dense[3] * 0.75, 0.2)))
+
+            # 4) Second-most complex object or structural corner junction
+            if len(by_polys) >= 2:
+                second = by_polys[1]
+                sec_pt = (
+                    0.5 * (second[1][0] + second[2][0]),
+                    0.5 * (second[1][1] + second[2][1]),
+                    0.5 * (second[1][2] + second[2][2]),
+                )
+                targets.append(("macro_4_secondary_detail", sec_pt, max(second[3] * 0.75, 0.2)))
+            else:
+                smin, smax = bounds.struct_min_xyz, bounds.struct_max_xyz
+                corner_pt = (smax[0], smin[1], 0.5 * (smin[2] + smax[2]))
+                targets.append(("macro_4_corner_joint", corner_pt, max(bounds.struct_radius * 0.55, 0.2)))
+        else:
+            cx, cy, cz = bounds.center
+            r = max(bounds.radius * 0.5, 0.25)
+            targets = [
+                ("macro_1_ground_contact", (cx, cy, bounds.min_xyz[2]), r),
+                ("macro_2_top_silhouette", (cx, cy, bounds.max_xyz[2]), r),
+                ("macro_3_dense_detail", (cx, cy, cz), r),
+                ("macro_4_corner_joint", (bounds.max_xyz[0], bounds.min_xyz[1], cz), r),
+            ]
+
+    views: list[tuple[str, tuple[float, float, float], tuple[float, float, float], float]] = []
+    for idx, (vname, target_pt, local_rad) in enumerate(targets):
+        az = math.radians(azimuths_deg[idx % len(azimuths_deg)])
+        ef = elev_factors[idx % len(elev_factors)]
+        # Camera distance strictly within 1.6-2.2 x local_radius
+        dist = max(local_rad * 1.9, 0.35)
+        cam_pos = (
+            target_pt[0] + dist * math.cos(az),
+            target_pt[1] + dist * math.sin(az),
+            target_pt[2] + dist * ef,
+        )
+        views.append((vname, cam_pos, target_pt, lens_mm))
+    return views
+
+
 def _camera_views(
     mode: str,
     bounds: _SceneBounds,
+    *,
+    objs_scope: Sequence[object] = (),
+    focus_objects: Sequence[str] | None = None,
+    focus_points: Sequence[tuple[float, float, float]] | None = None,
 ) -> list[tuple[str, tuple[float, float, float], tuple[float, float, float], float]]:
     """Return list of (view_name, cam_pos, target_xyz, lens_mm)."""
     cx, cy, cz = bounds.center
@@ -260,7 +425,7 @@ def _camera_views(
         ]
     if mode == "eye_level":
         return [_eye_level_view(bounds)]
-    if mode == "orbit_4view":
+    if mode in ("orbit_4view", "clay_4view"):
         views = []
         for idx, deg in enumerate((35.0, 125.0, 215.0, 305.0)):
             rad = math.radians(deg)
@@ -273,6 +438,13 @@ def _camera_views(
                 )
             )
         return views
+    if mode == "macro_crops":
+        return _compute_macro_views(
+            objs_scope,
+            bounds,
+            focus_objects=focus_objects,
+            focus_points=focus_points,
+        )
     if mode == "street_showcase":
         rad1 = math.radians(35.0)
         rad2 = math.radians(215.0)
@@ -310,6 +482,9 @@ def render_inspect(
     ground_z: float = 0.0,
     save_contact_sheet: bool = False,
     add_fallback_light: bool | None = None,
+    clay_override: bool = False,
+    focus_objects: Sequence[str] | None = None,
+    focus_points: Sequence[tuple[float, float, float]] | None = None,
     bpy_mod=None,
 ) -> RenderInspectResult:
     """Render kernel-controlled inspection views of the active scene or collection."""
@@ -318,6 +493,7 @@ def render_inspect(
 
     modes = _normalize_modes(mode)
     mode_label = "+".join(modes)
+    uses_clay = bool(clay_override) or ("clay_4view" in modes)
 
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -329,6 +505,8 @@ def render_inspect(
     prev_res = (scene.render.resolution_x, scene.render.resolution_y)
     prev_res_pct = int(scene.render.resolution_percentage)
     prev_use_compositing = bool(scene.render.use_compositing)
+    view_layer = scene.view_layers[0] if len(scene.view_layers) > 0 else None
+    prev_material_override = view_layer.material_override if view_layer is not None else None
     has_cycles = hasattr(scene, "cycles")
     prev_cycles_device = getattr(scene.cycles, "device", None) if has_cycles else None
     prev_cycles_samples = int(getattr(scene.cycles, "samples", 16)) if has_cycles else None
@@ -371,12 +549,31 @@ def render_inspect(
     )
     light_data = None
     light_obj = None
-    if need_fallback_light:
+    if need_fallback_light and not uses_clay:
         light_data = bpy_mod.data.lights.new("__omniforge_inspect_sun", type="SUN")
         light_data.energy = 3.0
         light_obj = bpy_mod.data.objects.new("__omniforge_inspect_sun", light_data)
         light_obj.rotation_euler = (math.radians(45.0), math.radians(15.0), math.radians(35.0))
         scene.collection.objects.link(light_obj)
+
+    clay_mat = None
+    clay_lights: list[tuple[object, object]] = []
+    if uses_clay:
+        clay_mat = _build_clay_override_material(bpy_mod, ao_distance=max(0.25, bounds.radius * 0.25))
+        # Studio side key + subtle rim light for high-contrast silhouette/bevel inspection
+        key_data = bpy_mod.data.lights.new("__omniforge_clay_key", type="SUN")
+        key_data.energy = 4.2
+        key_obj = bpy_mod.data.objects.new("__omniforge_clay_key", key_data)
+        key_obj.rotation_euler = (math.radians(52.0), math.radians(18.0), math.radians(55.0))
+        scene.collection.objects.link(key_obj)
+        clay_lights.append((key_obj, key_data))
+
+        rim_data = bpy_mod.data.lights.new("__omniforge_clay_rim", type="SUN")
+        rim_data.energy = 1.4
+        rim_obj = bpy_mod.data.objects.new("__omniforge_clay_rim", rim_data)
+        rim_obj.rotation_euler = (math.radians(30.0), math.radians(-12.0), math.radians(225.0))
+        scene.collection.objects.link(rim_obj)
+        clay_lights.append((rim_obj, rim_data))
 
     rendered_paths: list[Path] = []
     muted_count = 0
@@ -396,7 +593,19 @@ def render_inspect(
         with muted_file_output_nodes(scene, bpy_mod=bpy_mod) as muted_nodes:
             muted_count = len(muted_nodes)
             for m in modes:
-                for view_name, cam_pos, target_xyz, lens_mm in _camera_views(m, bounds):
+                if view_layer is not None:
+                    if clay_override or m == "clay_4view":
+                        view_layer.material_override = clay_mat
+                    else:
+                        view_layer.material_override = prev_material_override
+
+                for view_name, cam_pos, target_xyz, lens_mm in _camera_views(
+                    m,
+                    bounds,
+                    objs_scope=objs_scope,
+                    focus_objects=focus_objects,
+                    focus_points=focus_points,
+                ):
                     cam_data.lens = lens_mm
                     cam_obj.location = cam_pos
                     _look_at(cam_obj, target_xyz)
@@ -405,6 +614,8 @@ def render_inspect(
                     bpy_mod.ops.render.render(write_still=True)
                     rendered_paths.append(img_path)
     finally:
+        if view_layer is not None:
+            view_layer.material_override = prev_material_override
         scene.camera = prev_cam
         scene.render.engine = prev_engine
         scene.render.filepath = prev_filepath
@@ -432,6 +643,11 @@ def render_inspect(
             bpy_mod.data.objects.remove(light_obj, do_unlink=True)
         if light_data is not None:
             bpy_mod.data.lights.remove(light_data)
+        for l_obj, l_data in clay_lights:
+            bpy_mod.data.objects.remove(l_obj, do_unlink=True)
+            bpy_mod.data.lights.remove(l_data)
+        if clay_mat is not None:
+            bpy_mod.data.materials.remove(clay_mat)
         purge_orphans(bpy_mod=bpy_mod)
 
     contact_sheet_path: Path | None = None
@@ -451,4 +667,5 @@ def render_inspect(
         hidden_helper_objects=len(hidden_prev),
         contact_sheet_path=contact_sheet_path,
         added_fallback_light=need_fallback_light,
+        clay_override=uses_clay,
     )

@@ -157,6 +157,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["image_path", "output_dir"],
         },
     },
+    {
+        "name": "omniforge_inspect_clay_macro",
+        "description": "Render non-destructive clay_4view and/or automatic macro_crops inspection views and 2x2 contact sheet on a .blend scene.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "description": "Workspace directory path"},
+                "mode": {"type": "string", "enum": ["clay_4view", "macro_crops", "both"], "default": "clay_4view"},
+                "blend_path": {"type": "string", "description": "Optional explicit .blend file path (defaults to session active_blend)"},
+                "output_dir": {"type": "string"},
+                "render_engine": {"type": "string", "enum": ["WORKBENCH", "CYCLES"], "default": "WORKBENCH"},
+                "resolution": {"type": "integer", "default": 384},
+                "samples": {"type": "integer", "default": 16},
+                "focus_objects": {"type": "array", "items": {"type": "string"}},
+                "save_contact_sheet": {"type": "boolean", "default": True},
+            },
+            "required": ["workspace"],
+        },
+    },
 ]
 
 
@@ -227,6 +246,19 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             threshold=float(arguments.get("threshold", 0.14)),
             feather=float(arguments.get("feather", 0.05)),
             despill=bool(arguments.get("despill", True)),
+        )
+    if name == "omniforge_inspect_clay_macro":
+        res_px = int(arguments.get("resolution", 384))
+        return cli.cmd_inspect_clay_macro(
+            workspace=arguments["workspace"],
+            mode=str(arguments.get("mode", "clay_4view")),
+            blend_path=arguments.get("blend_path"),
+            output_dir=arguments.get("output_dir"),
+            render_engine=str(arguments.get("render_engine", "WORKBENCH")),
+            resolution=(res_px, res_px),
+            samples=int(arguments.get("samples", 16)),
+            focus_objects=arguments.get("focus_objects"),
+            save_contact_sheet=bool(arguments.get("save_contact_sheet", True)),
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 

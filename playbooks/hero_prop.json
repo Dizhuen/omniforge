@@ -69,10 +69,13 @@
         "ground_z": 0.0
       },
       "anti_slop": {
-        "min_polys": 24
+        "min_polys": 24,
+        "require_clay_inspect": false
       },
       "inspect_modes": [
-        "orbit_4view"
+        "orbit_4view",
+        "clay_4view",
+        "macro_crops"
       ]
     },
     "LOOKDEV_LIGHTING": {
@@ -92,10 +95,13 @@
         "min_polys": 24,
         "require_lighting": true,
         "require_render_inspect": true,
-        "require_vlm_critic": true
+        "require_vlm_critic": true,
+        "require_clay_inspect": false
       },
       "inspect_modes": [
-        "orbit_4view"
+        "orbit_4view",
+        "clay_4view",
+        "macro_crops"
       ],
       "default_inspect_mode": "orbit_4view"
     },

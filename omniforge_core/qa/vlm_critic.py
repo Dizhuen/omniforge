@@ -20,6 +20,7 @@ from typing import Any, Callable, Sequence
 
 VALID_VERDICT_SEVERITIES = frozenset({"ok", "warning", "critical"})
 VALID_ISSUE_SEVERITIES = frozenset({"info", "warning", "critical"})
+VALID_AB_WINNERS = frozenset({"after", "before", "tie"})
 
 DEFAULT_VLM_CRITIQUE_PROMPT = (
     "Inspect the rendered views (orbit_4view / top_down / hero_shot) against the task specification. "
@@ -49,6 +50,9 @@ class VLMCritiqueVerdict:
     issues: tuple[CritiqueIssue, ...] = ()
     image_paths: tuple[str, ...] = ()
     metrics: dict[str, Any] = field(default_factory=dict)
+    score: float | None = None
+    ab_winner: str | None = None
+    reference_image_sha256: str | None = None
 
     def to_feedback_text(self) -> str:
         lines = [f"VLM Verdict: passed={self.passed}, severity={self.severity}", f"Summary: {self.summary}"]
@@ -184,12 +188,88 @@ def parse_vlm_verdict_json(
             )
         )
 
+    raw_score = data.get("score")
+    parsed_score: float | None = None
+    if raw_score is not None:
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            return VLMCritiqueVerdict(
+                passed=False,
+                severity="critical",
+                summary="VLM score failed schema validation.",
+                issues=(
+                    CritiqueIssue(
+                        category="vlm_schema_error",
+                        severity="critical",
+                        description=f"Field 'score' must be a number in [0.0, 10.0], got {raw_score!r}.",
+                    ),
+                ),
+                image_paths=tuple(str(p) for p in image_paths),
+            )
+        parsed_score = float(raw_score)
+        if not (0.0 <= parsed_score <= 10.0):
+            return VLMCritiqueVerdict(
+                passed=False,
+                severity="critical",
+                summary=f"VLM score out of range [0, 10]: {parsed_score}.",
+                issues=(
+                    CritiqueIssue(
+                        category="vlm_schema_error",
+                        severity="critical",
+                        description=f"Field 'score' must be within [0.0, 10.0], got {parsed_score}.",
+                    ),
+                ),
+                image_paths=tuple(str(p) for p in image_paths),
+            )
+
+    raw_winner = data.get("ab_winner")
+    parsed_winner: str | None = None
+    if raw_winner is not None:
+        if not isinstance(raw_winner, str) or raw_winner not in VALID_AB_WINNERS:
+            return VLMCritiqueVerdict(
+                passed=False,
+                severity="critical",
+                summary=f"VLM ab_winner failed schema validation: {raw_winner!r}.",
+                issues=(
+                    CritiqueIssue(
+                        category="vlm_schema_error",
+                        severity="critical",
+                        description=(
+                            f"Field 'ab_winner' must be one of {sorted(VALID_AB_WINNERS)}, got {raw_winner!r}."
+                        ),
+                    ),
+                ),
+                image_paths=tuple(str(p) for p in image_paths),
+            )
+        parsed_winner = raw_winner
+
+    raw_ref_sha = data.get("reference_image_sha256")
+    parsed_ref_sha: str | None = None
+    if raw_ref_sha is not None:
+        if not isinstance(raw_ref_sha, str) or not raw_ref_sha.strip():
+            return VLMCritiqueVerdict(
+                passed=False,
+                severity="critical",
+                summary="VLM reference_image_sha256 failed schema validation.",
+                issues=(
+                    CritiqueIssue(
+                        category="vlm_schema_error",
+                        severity="critical",
+                        description="Field 'reference_image_sha256' must be a non-empty string when provided.",
+                    ),
+                ),
+                image_paths=tuple(str(p) for p in image_paths),
+            )
+        parsed_ref_sha = raw_ref_sha.strip().lower()
+
     return VLMCritiqueVerdict(
         passed=passed,
         severity=severity,
         summary=summary,
         issues=tuple(parsed_issues),
         image_paths=tuple(str(p) for p in image_paths),
+        score=parsed_score,
+        ab_winner=parsed_winner,
+        reference_image_sha256=parsed_ref_sha,
     )
 
 
@@ -350,7 +430,7 @@ def write_vlm_verdict_file(
     if any(i.category in ("vlm_parse_error", "vlm_schema_error") for i in parsed.issues):
         raise ValueError(f"Invalid VLM verdict JSON: {parsed.summary}")
 
-    payload = {
+    payload: dict[str, Any] = {
         "step_id": step_id,
         "image_sha256": sha_clean,
         "submitted_at": time.time(),
@@ -367,6 +447,12 @@ def write_vlm_verdict_file(
             for iss in parsed.issues
         ],
     }
+    if parsed.score is not None:
+        payload["score"] = parsed.score
+    if parsed.ab_winner is not None:
+        payload["ab_winner"] = parsed.ab_winner
+    if parsed.reference_image_sha256 is not None:
+        payload["reference_image_sha256"] = parsed.reference_image_sha256
 
     dest = Path(verdict_dir_or_path).resolve()
     if dest.suffix.lower() == ".json":

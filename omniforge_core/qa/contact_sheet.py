@@ -1,10 +1,86 @@
-"""Approval Gate contact-sheet assembler using Blender's built-in image API (zero extra deps)."""
+"""Approval Gate contact-sheet and Reference-Anchored A/B comparison strip assembler (zero extra deps)."""
 
 from __future__ import annotations
 
 import math
 from pathlib import Path
 from typing import Sequence
+
+import numpy as np
+
+from ..textures.forge import read_png_rgba, write_png_rgba
+
+
+def _resize_rgba_bilinear(arr: np.ndarray, new_h: int, new_w: int) -> np.ndarray:
+    """Pure-numpy bilinear resize of a float32 (H, W, 4) array."""
+    src_h, src_w, c = arr.shape
+    if src_h == new_h and src_w == new_w:
+        return arr
+
+    y = np.linspace(0.0, max(0, src_h - 1), new_h, dtype=np.float32)
+    x = np.linspace(0.0, max(0, src_w - 1), new_w, dtype=np.float32)
+
+    y0 = np.floor(y).astype(np.int32)
+    x0 = np.floor(x).astype(np.int32)
+    y1 = np.minimum(y0 + 1, src_h - 1)
+    x1 = np.minimum(x0 + 1, src_w - 1)
+
+    wy = (y - y0)[:, None, None]
+    wx = (x - x0)[None, :, None]
+
+    top = arr[y0[:, None], x0[None, :], :] * (1.0 - wx) + arr[y0[:, None], x1[None, :], :] * wx
+    bot = arr[y1[:, None], x0[None, :], :] * (1.0 - wx) + arr[y1[:, None], x1[None, :], :] * wx
+    return np.clip(top * (1.0 - wy) + bot * wy, 0.0, 1.0).astype(np.float32)
+
+
+def build_ab_comparison_sheet(
+    before_png: str | Path,
+    after_png: str | Path,
+    output_path: str | Path,
+    *,
+    reference_png: str | Path | None = None,
+    divider_px: int = 6,
+) -> Path:
+    """Stitch BEFORE | AFTER (or REFERENCE | BEFORE | AFTER) horizontally at uniform height with crisp dividers."""
+    ordered: list[Path] = []
+    if reference_png is not None:
+        ordered.append(Path(reference_png).resolve())
+    ordered.append(Path(before_png).resolve())
+    ordered.append(Path(after_png).resolve())
+
+    for p in ordered:
+        if not p.is_file():
+            raise FileNotFoundError(f"A/B comparison input PNG not found: {p}")
+
+    frames = [read_png_rgba(p) for p in ordered]
+    target_h = max(int(f.shape[0]) for f in frames)
+    resized: list[np.ndarray] = []
+    for f in frames:
+        h, w, _ = f.shape
+        if h != target_h:
+            new_w = max(1, int(round(w * (float(target_h) / float(h)))))
+            resized.append(_resize_rgba_bilinear(f, target_h, new_w))
+        else:
+            resized.append(f)
+
+    div = max(0, int(divider_px))
+    total_w = sum(int(f.shape[1]) for f in resized) + div * (len(resized) - 1)
+    canvas = np.zeros((target_h, total_w, 4), dtype=np.float32)
+    # High-contrast neutral-light divider bar
+    canvas[:, :, 0] = 0.86
+    canvas[:, :, 1] = 0.87
+    canvas[:, :, 2] = 0.90
+    canvas[:, :, 3] = 1.0
+
+    cursor_x = 0
+    for idx, f in enumerate(resized):
+        fw = int(f.shape[1])
+        canvas[:, cursor_x : cursor_x + fw, :] = f
+        cursor_x += fw
+        if idx < len(resized) - 1:
+            cursor_x += div
+
+    return write_png_rgba(output_path, canvas)
 
 
 def build_contact_sheet(
@@ -21,8 +97,6 @@ def build_contact_sheet(
 
     if bpy_mod is None:
         import bpy as bpy_mod  # type: ignore
-
-    import numpy as np  # bundled with bpy
 
     loaded = []
     try:

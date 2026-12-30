@@ -28,6 +28,7 @@ from .kernel.playbooks import (
 from .kernel.runner import ForgeRunner, StepSpec, execute_deferred_gpu_jobs, run_batch_map
 from .kernel.stage_gate import StageGateMachine, StageGateViolationError
 from .packaging import build_blender_extension_zip
+from .qa.render_inspect import render_inspect
 from .qa.vlm_critic import (
     FileBackedVLMCritic,
     compute_images_sha256,
@@ -528,6 +529,73 @@ def cmd_forge_pbr(
     return result
 
 
+def cmd_inspect_clay_macro(
+    workspace: str | Path,
+    *,
+    mode: str = "clay_4view",
+    blend_path: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    render_engine: str = "WORKBENCH",
+    resolution: tuple[int, int] = (384, 384),
+    samples: int = 16,
+    focus_objects: list[str] | None = None,
+    focus_points: list[tuple[float, float, float]] | None = None,
+    save_contact_sheet: bool = True,
+    bpy_mod=None,
+) -> dict[str, Any]:
+    """Render non-destructive clay_4view and/or macro_crops inspection views on the active .blend."""
+    fdir = _forge_dir(workspace)
+    fdir.mkdir(parents=True, exist_ok=True)
+    session = _read_json_if_exists(_session_path(fdir)) or {}
+
+    mode_norm = str(mode).strip().lower()
+    if mode_norm == "both":
+        modes_arg: str | tuple[str, ...] = ("clay_4view", "macro_crops")
+    elif mode_norm in ("clay_4view", "macro_crops"):
+        modes_arg = mode_norm
+    else:
+        raise ValueError(f"Unsupported inspect-clay-macro mode {mode!r}; expected 'clay_4view', 'macro_crops', or 'both'")
+
+    engine = _ENGINE_ALIASES.get(str(render_engine).upper())
+    if engine is None:
+        raise ValueError(f"Unsupported render_engine {render_engine!r}; expected WORKBENCH, CYCLES, or EEVEE")
+
+    if bpy_mod is None:
+        import bpy as bpy_mod  # type: ignore
+
+    in_blend = Path(blend_path).resolve() if blend_path else (
+        Path(session["active_blend"]) if session.get("active_blend") and Path(session["active_blend"]).is_file() else None
+    )
+    if in_blend is not None:
+        if not in_blend.is_file():
+            raise FileNotFoundError(f"Blend file not found: {in_blend}")
+        bpy_mod.ops.wm.open_mainfile(filepath=str(in_blend))
+
+    out_dir = Path(output_dir).resolve() if output_dir else (fdir / "exports" / f"inspect_{mode_norm}")
+    res = render_inspect(
+        out_dir,
+        mode=modes_arg,
+        engine=engine,
+        resolution=(int(resolution[0]), int(resolution[1])),
+        samples=int(samples),
+        save_contact_sheet=bool(save_contact_sheet),
+        focus_objects=focus_objects,
+        focus_points=focus_points,
+        bpy_mod=bpy_mod,
+    )
+    image_sha = compute_images_sha256(res.image_paths) if res.image_paths else None
+    return {
+        "ok": True,
+        "mode": res.mode,
+        "engine": res.engine,
+        "clay_override": res.clay_override,
+        "image_paths": [str(p) for p in res.image_paths],
+        "image_sha256": image_sha,
+        "contact_sheet_path": str(res.contact_sheet_path) if res.contact_sheet_path else None,
+        "blend_path": str(in_blend) if in_blend else None,
+    }
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -604,6 +672,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pbr.add_argument("--feather", type=float, default=0.05)
     p_pbr.add_argument("--no-despill", action="store_true")
 
+    p_cm = sub.add_parser("inspect-clay-macro", help="Render clay_4view and/or macro_crops inspection views")
+    p_cm.add_argument("--workspace", required=True)
+    p_cm.add_argument("--mode", default="clay_4view", choices=["clay_4view", "macro_crops", "both"])
+    p_cm.add_argument("--blend", default=None)
+    p_cm.add_argument("--out-dir", default=None)
+    p_cm.add_argument("--render-engine", default="WORKBENCH", choices=["WORKBENCH", "CYCLES", "BLENDER_WORKBENCH"])
+    p_cm.add_argument("--resolution", type=int, default=384)
+    p_cm.add_argument("--samples", type=int, default=16)
+    p_cm.add_argument("--focus-object", action="append", default=None)
+    p_cm.add_argument("--no-contact-sheet", action="store_true")
+
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
     p_ext.add_argument("--repo-root", default=None)
@@ -679,6 +758,18 @@ def main(argv: list[str] | None = None) -> int:
                 threshold=args.threshold,
                 feather=args.feather,
                 despill=not bool(args.no_despill),
+            )
+        elif args.command == "inspect-clay-macro":
+            res = cmd_inspect_clay_macro(
+                args.workspace,
+                mode=args.mode,
+                blend_path=args.blend,
+                output_dir=args.out_dir,
+                render_engine=args.render_engine,
+                resolution=(args.resolution, args.resolution),
+                samples=args.samples,
+                focus_objects=args.focus_object,
+                save_contact_sheet=not bool(args.no_contact_sheet),
             )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
