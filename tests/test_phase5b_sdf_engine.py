@@ -682,3 +682,176 @@ def test_cli_sdf_build_and_mcp_subprocess(tmp_path: Path) -> None:
     assert payload["is_watertight_manifold"] is True
     assert mcp_blend.is_file() and mcp_blend.stat().st_size > 0
     assert mcp_glb.is_file() and mcp_glb.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 5B Audit Hotfix Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _component_signed_volumes(obj: bpy.types.Object) -> list[float]:
+    """Return sorted signed volumes of each connected face component."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        visited: set[int] = set()
+        vols: list[float] = []
+        for f in bm.faces:
+            if f.index in visited:
+                continue
+            stack = [f]
+            visited.add(f.index)
+            comp_faces = []
+            while stack:
+                cur = stack.pop()
+                comp_faces.append(cur)
+                for e in cur.edges:
+                    for lf in e.link_faces:
+                        if lf.index not in visited:
+                            visited.add(lf.index)
+                            stack.append(lf)
+            sub = bmesh.new()
+            try:
+                vmap: dict[int, bmesh.types.BMVert] = {}
+                for cf in comp_faces:
+                    fverts = []
+                    for v in cf.verts:
+                        if v.index not in vmap:
+                            vmap[v.index] = sub.verts.new(v.co)
+                        fverts.append(vmap[v.index])
+                    sub.faces.new(fverts)
+                vols.append(float(sub.calc_volume(signed=True)))
+            finally:
+                sub.free()
+        return sorted(vols)
+    finally:
+        bm.free()
+
+
+def test_shell_inner_cavity_normal_orientation_default_and_recalc() -> None:
+    _reset_scene()
+    shell_graph = {
+        "op": "shell",
+        "thickness": 0.25,
+        "child": {"op": "primitive", "shape": "sphere", "radius": 1.0},
+    }
+    # Centered shell: |r - 1.0| - 0.125 = 0 -> r_inner = 0.875, r_outer = 1.125
+    expected_vol = (4.0 / 3.0) * math.pi * (1.125**3 - 0.875**3)
+
+    for label, kwargs in (
+        ("ShellDefault", {}),
+        ("ShellRecalcTrue", {"recalc_normals": True}),
+    ):
+        rep = sdf_to_blender_mesh(
+            shell_graph,
+            name=label,
+            bounds_min=(-1.35, -1.35, -1.35),
+            bounds_max=(1.35, 1.35, 1.35),
+            voxel_size=0.04,
+            bpy_mod=bpy,
+            **kwargs,
+        )
+        assert rep["is_watertight_manifold"] is True
+        obj = bpy.data.objects[rep["object_name"]]
+        comp_vols = _component_signed_volumes(obj)
+        assert len(comp_vols) == 2, f"{label}: expected 2 components, got {len(comp_vols)}"
+        inner_vol, outer_vol = comp_vols[0], comp_vols[1]
+        assert inner_vol < 0.0, f"{label}: inner cavity signed volume must be < 0, got {inner_vol:.4f}"
+        assert outer_vol > 0.0, f"{label}: outer shell signed volume must be > 0, got {outer_vol:.4f}"
+        total_vol = inner_vol + outer_vol
+        rel_err = abs(total_vol - expected_vol) / expected_vol
+        assert rel_err <= 0.03, (
+            f"{label}: total signed volume {total_vol:.4f} differs from analytical {expected_vol:.4f} "
+            f"by {rel_err * 100:.2f}%"
+        )
+
+
+def test_voxel_remesh_max_voxels_guard() -> None:
+    _reset_scene()
+    assert "Boolean Union" not in (remesh_objects_via_voxel_union.__doc__ or "")
+
+    # 1) sdf_to_blender_mesh with tiny voxel_remesh_size fails closed instantly
+    t0 = time.perf_counter()
+    with pytest.raises(SDFMemoryGuardError):
+        sdf_to_blender_mesh(
+            {"op": "primitive", "shape": "sphere", "radius": 1.0},
+            name="GuardedRemesh",
+            bounds_min=(-1.2, -1.2, -1.2),
+            bounds_max=(1.2, 1.2, 1.2),
+            voxel_size=0.1,
+            voxel_remesh_size=0.001,
+            max_voxels=500_000,
+            bpy_mod=bpy,
+        )
+    assert (time.perf_counter() - t0) < 0.25
+
+    # 2) remesh_objects_via_voxel_union with tiny voxel_size fails closed instantly
+    m = bpy.data.meshes.new("GuardCube_Mesh")
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_cube(bm, size=2.0)
+        bm.to_mesh(m)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new("GuardCube", m)
+    bpy.context.scene.collection.objects.link(obj)
+
+    t1 = time.perf_counter()
+    with pytest.raises(SDFMemoryGuardError):
+        remesh_objects_via_voxel_union(
+            [obj],
+            voxel_size=0.001,
+            max_voxels=500_000,
+            bpy_mod=bpy,
+        )
+    assert (time.perf_counter() - t1) < 0.25
+
+
+def test_mesh_sdf_single_bvh_cache_and_aabb_fast_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omniforge_core.geometry import sdf_engine
+
+    _reset_scene()
+    src_mesh = bpy.data.meshes.new("CachedCube_Mesh")
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_cube(bm, size=1.4)
+        bm.to_mesh(src_mesh)
+    finally:
+        bm.free()
+    src_obj = bpy.data.objects.new("CachedCube", src_mesh)
+    bpy.context.scene.collection.objects.link(src_obj)
+
+    build_count = 0
+    orig_init = sdf_engine._MeshSDFCacheEntry.__init__
+
+    def _counting_init(self, obj, bpy_mod):  # type: ignore[no-untyped-def]
+        nonlocal build_count
+        build_count += 1
+        orig_init(self, obj, bpy_mod)
+
+    monkeypatch.setattr(sdf_engine._MeshSDFCacheEntry, "__init__", _counting_init)
+
+    graph = {
+        "op": "subtract",
+        "children": [
+            {"op": "primitive", "shape": "mesh_sdf", "object_name": "CachedCube"},
+            {"op": "primitive", "shape": "cylinder", "radius": 0.3, "height": 2.2},
+        ],
+    }
+    # Auto-bounds (bounds_min=None, bounds_max=None) exercises both estimate_sdf_bounds AND evaluate_sdf_grid
+    rep = sdf_to_blender_mesh(
+        graph,
+        name="CachedDrilledCube",
+        voxel_size=0.07,
+        recalc_normals=True,
+        bpy_mod=bpy,
+    )
+    assert build_count == 1, f"Expected BVHTree to be built strictly once, got {build_count}"
+    assert rep["is_watertight_manifold"] is True
+
+    drilled_bvh = _mesh_bvh(bpy.data.objects[rep["object_name"]])
+    hit_center, _, _, _ = drilled_bvh.ray_cast(Vector((0.0, 0.0, -2.0)), Vector((0.0, 0.0, 1.0)))
+    assert hit_center is None, f"Expected unobstructed through-hole, hit at {hit_center}"
+    hit_wall, _, _, _ = drilled_bvh.ray_cast(Vector((0.55, 0.0, -2.0)), Vector((0.0, 0.0, 1.0)))
+    assert hit_wall is not None

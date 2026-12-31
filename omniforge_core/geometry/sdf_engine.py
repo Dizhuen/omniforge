@@ -552,16 +552,26 @@ class _MeshSDFCacheEntry:
                 return True
         return inside_votes >= 2
 
-    def evaluate(self, pts: np.ndarray) -> np.ndarray:
-        """Compute signed Euclidean distance for Nx3 float32 points."""
+    def evaluate(self, pts: np.ndarray, *, narrow_band: float | None = None) -> np.ndarray:
+        """Compute signed Euclidean distance for Nx3 float32 points with AABB fast-path.
+
+        For points outside the mesh AABB whose vectorized lower-bound distance to the AABB
+        exceeds ``narrow_band`` (when provided), the positive AABB lower bound is returned
+        directly without invoking Python ``BVHTree.find_nearest``, preserving 100% sign
+        fidelity and exact surface distance within ``|d| <= narrow_band``.
+        """
         n = pts.shape[0]
-        out = np.empty(n, dtype=np.float32)
-        bvh = self.bvh
-        vec_cls = self._vector_cls
+        if n == 0:
+            return np.empty(0, dtype=np.float32)
+
+        q_low = np.maximum(self.aabb_min - pts, np.float32(0.0))
+        q_high = np.maximum(pts - self.aabb_max, np.float32(0.0))
+        d_box = q_low + q_high
+        aabb_dist = np.sqrt(np.sum(d_box * d_box, axis=1)).astype(np.float32)
+
         eps_box = np.float32(1e-3)
         bmin = self.aabb_min - eps_box
         bmax = self.aabb_max + eps_box
-
         in_box = (
             (pts[:, 0] >= bmin[0])
             & (pts[:, 0] <= bmax[0])
@@ -571,17 +581,30 @@ class _MeshSDFCacheEntry:
             & (pts[:, 2] <= bmax[2])
         )
 
-        pts_list = pts.tolist()
-        in_box_list = in_box.tolist()
-        for i in range(n):
-            v = vec_cls(pts_list[i])
-            _loc, _norm, _idx, dist = bvh.find_nearest(v)
+        if narrow_band is not None and math.isfinite(narrow_band) and narrow_band > 0.0:
+            out = aabb_dist.copy()
+            near_indices = np.nonzero(in_box | (aabb_dist <= np.float32(narrow_band)))[0]
+        else:
+            out = np.empty(n, dtype=np.float32)
+            near_indices = np.arange(n, dtype=np.int64)
+
+        if near_indices.size == 0:
+            return out
+
+        bvh = self.bvh
+        vec_cls = self._vector_cls
+        near_pts = pts[near_indices].tolist()
+        near_in_box = in_box[near_indices].tolist()
+        near_idx_list = near_indices.tolist()
+        for j, idx in enumerate(near_idx_list):
+            v = vec_cls(near_pts[j])
+            _loc, _norm, _fidx, dist = bvh.find_nearest(v)
             if dist is None:
-                out[i] = np.float32(1e6)
-            elif in_box_list[i] and self._is_inside(v):
-                out[i] = np.float32(-dist)
+                out[idx] = np.float32(1e6)
+            elif near_in_box[j] and self._is_inside(v):
+                out[idx] = np.float32(-dist)
             else:
-                out[i] = np.float32(dist)
+                out[idx] = np.float32(dist)
         return out
 
 
@@ -590,12 +613,35 @@ class _MeshSDFCacheEntry:
 # ---------------------------------------------------------------------------
 
 
+def _compute_mesh_narrow_band(node: dict[str, Any], base_band: float) -> float:
+    """Compute a conservative narrow-band distance around mesh_sdf nodes for AABB fast-path."""
+    op = node["op"]
+    if op == "primitive":
+        return base_band
+    if op == "scale":
+        f = max(float(node["factor"]), 1e-4)
+        return _compute_mesh_narrow_band(node["child"], base_band / f)
+    if op in ("translate", "rotate_euler", "mirror", "twist", "bend"):
+        return _compute_mesh_narrow_band(node["child"], base_band)
+    if op == "offset":
+        return _compute_mesh_narrow_band(node["child"], base_band + abs(float(node["distance"])))
+    if op == "shell":
+        return _compute_mesh_narrow_band(node["child"], base_band + 0.5 * float(node["thickness"]))
+    if op in ("displace_noise", "displace_voronoi"):
+        return _compute_mesh_narrow_band(node["child"], base_band + 1.5 * abs(float(node["amplitude"])))
+    if op in BOOLEAN_OPS:
+        extra = float(node["k"]) if op in SMOOTH_BOOLEAN_OPS else 0.0
+        return max(_compute_mesh_narrow_band(c, base_band + extra) for c in node["children"])
+    return base_band
+
+
 def _eval_node(
     node: dict[str, Any],
     pts: np.ndarray,
     *,
     bpy_mod: Any,
     mesh_cache: dict[str, _MeshSDFCacheEntry],
+    narrow_band: float | None = None,
 ) -> np.ndarray:
     op = node["op"]
 
@@ -697,20 +743,21 @@ def _eval_node(
                     raise SDFValidationError(f"mesh_sdf object {obj_name!r} not found or is not a MESH")
                 entry = _MeshSDFCacheEntry(obj, bpy_mod)
                 mesh_cache[obj_name] = entry
-            return entry.evaluate(pts)
+            return entry.evaluate(pts, narrow_band=narrow_band)
 
     if op == "translate":
         off = np.array(node["offset"], dtype=np.float32)
-        return _eval_node(node["child"], pts - off, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        return _eval_node(node["child"], pts - off, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
 
     if op == "rotate_euler":
         rot = _rotation_matrix_xyz(tuple(node["angles_deg"]))
         # Inverse rotation: p_local = R^T @ p => pts @ R
-        return _eval_node(node["child"], pts @ rot, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        return _eval_node(node["child"], pts @ rot, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
 
     if op == "scale":
         factor = np.float32(node["factor"])
-        d = _eval_node(node["child"], pts / factor, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        child_band = (narrow_band / float(factor)) if narrow_band is not None else None
+        d = _eval_node(node["child"], pts / factor, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=child_band)
         return (d * factor).astype(np.float32)
 
     if op == "mirror":
@@ -718,7 +765,7 @@ def _eval_node(
         for ax in node["axes"]:
             idx = 0 if ax == "X" else (1 if ax == "Y" else 2)
             p_m[:, idx] = np.abs(p_m[:, idx])
-        return _eval_node(node["child"], p_m, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        return _eval_node(node["child"], p_m, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
 
     if op == "twist":
         axis = node["axis"]
@@ -739,7 +786,7 @@ def _eval_node(
             c, s = np.cos(ang), np.sin(ang)
             p_t[:, 1] = c * pts[:, 1] - s * pts[:, 2]
             p_t[:, 2] = s * pts[:, 1] + c * pts[:, 2]
-        return _eval_node(node["child"], p_t, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        return _eval_node(node["child"], p_t, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
 
     if op == "bend":
         axis = node["axis"]
@@ -760,14 +807,14 @@ def _eval_node(
             c, s = np.cos(ang), np.sin(ang)
             p_b[:, 0] = c * pts[:, 0] - s * pts[:, 1]
             p_b[:, 1] = s * pts[:, 0] + c * pts[:, 1]
-        return _eval_node(node["child"], p_b, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        return _eval_node(node["child"], p_b, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
 
     if op in BOOLEAN_OPS:
         children = node["children"]
-        acc = _eval_node(children[0], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        acc = _eval_node(children[0], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
         k = np.float32(node["k"]) if op in SMOOTH_BOOLEAN_OPS else np.float32(0.0)
         for child in children[1:]:
-            b = _eval_node(child, pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+            b = _eval_node(child, pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
             if op == "union":
                 acc = np.minimum(acc, b)
             elif op == "subtract":
@@ -786,20 +833,20 @@ def _eval_node(
         return acc.astype(np.float32)
 
     if op == "offset":
-        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
         return (d - np.float32(node["distance"])).astype(np.float32)
 
     if op == "shell":
-        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
         return (np.abs(d) - np.float32(0.5 * node["thickness"])).astype(np.float32)
 
     if op == "displace_noise":
-        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
         n = _fbm_noise_3d(pts, node["scale"], node["octaves"], node["seed"])
         return (d + np.float32(node["amplitude"]) * n).astype(np.float32)
 
     if op == "displace_voronoi":
-        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        d = _eval_node(node["child"], pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache, narrow_band=narrow_band)
         v = _voronoi_3d(pts, node["scale"], node["mode"], node["seed"])
         return (d + np.float32(node["amplitude"]) * v).astype(np.float32)
 
@@ -829,6 +876,7 @@ def evaluate_sdf_points(
 def _estimate_bounds_node(
     node: dict[str, Any],
     bpy_mod: Any = None,
+    mesh_cache: dict[str, _MeshSDFCacheEntry] | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Return conservative (bmin, bmax) float32 pair or None for unbounded half-space."""
     op = node["op"]
@@ -863,23 +911,28 @@ def _estimate_bounds_node(
         if shape == "plane":
             return None
         if shape == "mesh_sdf":
-            if bpy_mod is None:
-                import bpy as bpy_mod  # type: ignore
-            obj = bpy_mod.data.objects.get(node["object_name"])
-            if obj is None or obj.type != "MESH" or obj.data is None:
-                raise SDFValidationError(f"mesh_sdf object {node['object_name']!r} not found or not a MESH")
-            entry = _MeshSDFCacheEntry(obj, bpy_mod)
+            obj_name = node["object_name"]
+            entry = mesh_cache.get(obj_name) if mesh_cache is not None else None
+            if entry is None:
+                if bpy_mod is None:
+                    import bpy as bpy_mod  # type: ignore
+                obj = bpy_mod.data.objects.get(obj_name)
+                if obj is None or obj.type != "MESH" or obj.data is None:
+                    raise SDFValidationError(f"mesh_sdf object {obj_name!r} not found or not a MESH")
+                entry = _MeshSDFCacheEntry(obj, bpy_mod)
+                if mesh_cache is not None:
+                    mesh_cache[obj_name] = entry
             return entry.aabb_min.copy(), entry.aabb_max.copy()
 
     if op == "translate":
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         off = np.array(node["offset"], dtype=np.float32)
         return sub[0] + off, sub[1] + off
 
     if op == "rotate_euler":
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         rot = _rotation_matrix_xyz(tuple(node["angles_deg"]))
@@ -892,14 +945,14 @@ def _estimate_bounds_node(
         return rc.min(axis=0), rc.max(axis=0)
 
     if op == "scale":
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         f = np.float32(node["factor"])
         return sub[0] * f, sub[1] * f
 
     if op == "mirror":
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         b0, b1 = sub[0].copy(), sub[1].copy()
@@ -911,7 +964,7 @@ def _estimate_bounds_node(
         return b0, b1
 
     if op in ("twist", "bend"):
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         # Conservative bounding sphere expansion
@@ -919,7 +972,7 @@ def _estimate_bounds_node(
         return np.array([-rad, -rad, -rad], dtype=np.float32), np.array([rad, rad, rad], dtype=np.float32)
 
     if op in BOOLEAN_OPS:
-        subs = [_estimate_bounds_node(c, bpy_mod=bpy_mod) for c in node["children"]]
+        subs = [_estimate_bounds_node(c, bpy_mod=bpy_mod, mesh_cache=mesh_cache) for c in node["children"]]
         if op in ("subtract", "smooth_subtract"):
             return subs[0]
         valid = [s for s in subs if s is not None]
@@ -934,21 +987,21 @@ def _estimate_bounds_node(
         return b0, b1
 
     if op == "offset":
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         d = max(0.0, float(node["distance"]))
         return sub[0] - np.float32(d), sub[1] + np.float32(d)
 
     if op == "shell":
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         pad = np.float32(0.5 * node["thickness"])
         return sub[0] - pad, sub[1] + pad
 
     if op in ("displace_noise", "displace_voronoi"):
-        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod)
+        sub = _estimate_bounds_node(node["child"], bpy_mod=bpy_mod, mesh_cache=mesh_cache)
         if sub is None:
             return None
         pad = np.float32(abs(float(node["amplitude"])) * 1.5)
@@ -963,10 +1016,11 @@ def estimate_sdf_bounds(
     padding: float = 0.1,
     max_depth: int = DEFAULT_MAX_DEPTH,
     bpy_mod: Any = None,
+    mesh_cache: dict[str, _MeshSDFCacheEntry] | None = None,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """Compute conservative padded (bounds_min, bounds_max) for an SDF graph."""
     norm = validate_sdf_graph(graph, max_depth=max_depth)
-    est = _estimate_bounds_node(norm, bpy_mod=bpy_mod)
+    est = _estimate_bounds_node(norm, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
     if est is None:
         raise SDFValidationError("Cannot auto-estimate bounds for an unbounded SDF graph; pass bounds_min/bounds_max")
     pad = max(0.0, float(padding))
@@ -1031,6 +1085,7 @@ def evaluate_sdf_grid(
     max_depth: int = DEFAULT_MAX_DEPTH,
     z_chunk_size: int = 8,
     bpy_mod: Any = None,
+    mesh_cache: dict[str, _MeshSDFCacheEntry] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Evaluate SDF on a regular 3D grid in float32 using Z-slices to cap peak RSS.
 
@@ -1052,7 +1107,8 @@ def evaluate_sdf_grid(
     n_xy = nx * ny
 
     field = np.empty((nx, ny, nz), dtype=np.float32)
-    mesh_cache: dict[str, _MeshSDFCacheEntry] = {}
+    active_cache: dict[str, _MeshSDFCacheEntry] = mesh_cache if mesh_cache is not None else {}
+    narrow_band = _compute_mesh_narrow_band(norm_graph, 3.5 * vs)
     step = max(1, int(z_chunk_size))
 
     for z0 in range(0, nz, step):
@@ -1065,7 +1121,13 @@ def evaluate_sdf_grid(
             pts[s:e, 0] = gx_flat
             pts[s:e, 1] = gy_flat
             pts[s:e, 2] = zs[z0 + k_rel]
-        vals = _eval_node(norm_graph, pts, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        vals = _eval_node(
+            norm_graph,
+            pts,
+            bpy_mod=bpy_mod,
+            mesh_cache=active_cache,
+            narrow_band=narrow_band,
+        )
         # vals layout is (cz, nx, ny) -> transpose to (nx, ny, cz)
         field[:, :, z0:z1] = vals.reshape((cz, nx, ny)).transpose(1, 2, 0)
 
@@ -1399,15 +1461,91 @@ def _apply_box_uv_bmesh(mesh: Any) -> None:
         bm.free()
 
 
-def _recalc_normals_and_inspect_manifold(mesh: Any, *, recalc_normals: bool) -> tuple[bool, int]:
-    """Optionally recalculate outward normals and return (is_watertight_manifold, non_manifold_edges)."""
+def _orient_components_by_sdf(
+    bm: Any,
+    norm_graph: dict[str, Any],
+    *,
+    eps: float,
+    bpy_mod: Any,
+    mesh_cache: dict[str, _MeshSDFCacheEntry],
+) -> bool:
+    """Ensure every connected component's face normals point toward positive SDF (+gradient).
+
+    For outer shells, normals point outward (signed volume > 0); for internal cavities
+    such as ``shell``, normals point inward into the cavity (signed volume < 0).
+    Returns True if any component was flipped.
+    """
+    import bmesh  # type: ignore
+
+    bm.faces.ensure_lookup_table()
+    bm.normal_update()
+    visited: set[int] = set()
+    flipped_any = False
+
+    for face in bm.faces:
+        if face.index in visited:
+            continue
+        comp_faces = []
+        stack = [face]
+        visited.add(face.index)
+        while stack:
+            cur = stack.pop()
+            comp_faces.append(cur)
+            for edge in cur.edges:
+                for lf in edge.link_faces:
+                    if lf.index not in visited:
+                        visited.add(lf.index)
+                        stack.append(lf)
+
+        # Sample up to 512 evenly distributed faces of this component for SDF gradient sign check
+        stride = max(1, len(comp_faces) // 512)
+        sampled = comp_faces[::stride]
+        centers = np.array(
+            [[f.calc_center_median().x, f.calc_center_median().y, f.calc_center_median().z] for f in sampled],
+            dtype=np.float32,
+        )
+        normals = np.array([[f.normal.x, f.normal.y, f.normal.z] for f in sampled], dtype=np.float32)
+        n_len = np.linalg.norm(normals, axis=1, keepdims=True)
+        valid = n_len[:, 0] > 1e-8
+        if not np.any(valid):
+            continue
+        c_v = centers[valid]
+        n_v = normals[valid] / n_len[valid]
+        step = np.float32(max(float(eps), 1e-4))
+        d_plus = _eval_node(norm_graph, c_v + step * n_v, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        d_minus = _eval_node(norm_graph, c_v - step * n_v, bpy_mod=bpy_mod, mesh_cache=mesh_cache)
+        if float(np.mean(d_plus - d_minus)) < 0.0:
+            bmesh.ops.reverse_faces(bm, faces=comp_faces)
+            flipped_any = True
+
+    return flipped_any
+
+
+def _recalc_normals_and_inspect_manifold(
+    mesh: Any,
+    *,
+    recalc_normals: bool,
+    sdf_graph: dict[str, Any] | None = None,
+    sdf_eps: float = 0.01,
+    verify_sdf_orientation: bool = False,
+    bpy_mod: Any = None,
+    mesh_cache: dict[str, _MeshSDFCacheEntry] | None = None,
+) -> tuple[bool, int]:
+    """Optionally recalculate normals, verify per-component SDF orientation, and inspect manifoldness."""
     import bmesh  # type: ignore
 
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
+        modified = False
         if recalc_normals and bm.faces:
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+            modified = True
+        if verify_sdf_orientation and sdf_graph is not None and bm.faces:
+            cache = mesh_cache if mesh_cache is not None else {}
+            if _orient_components_by_sdf(bm, sdf_graph, eps=sdf_eps, bpy_mod=bpy_mod, mesh_cache=cache):
+                modified = True
+        if modified:
             bm.to_mesh(mesh)
         non_manifold = sum(1 for e in bm.edges if not e.is_manifold)
         is_watertight = len(bm.edges) > 0 and len(bm.faces) > 0 and non_manifold == 0
@@ -1428,7 +1566,7 @@ def sdf_to_blender_mesh(
     smooth_iterations: int = 0,
     voxel_remesh_size: float | None = None,
     decimate_ratio: float | None = None,
-    recalc_normals: bool = True,
+    recalc_normals: bool = False,
     shade_smooth: bool = True,
     auto_uv: bool = False,
     collection: Any = None,
@@ -1444,6 +1582,7 @@ def sdf_to_blender_mesh(
         import bpy as bpy_mod  # type: ignore
 
     norm_graph = validate_sdf_graph(graph, max_depth=max_depth)
+    mesh_cache: dict[str, _MeshSDFCacheEntry] = {}
 
     if bounds_min is None or bounds_max is None:
         auto_min, auto_max = estimate_sdf_bounds(
@@ -1451,12 +1590,19 @@ def sdf_to_blender_mesh(
             padding=max(3.0 * float(voxel_size), 0.05),
             max_depth=max_depth,
             bpy_mod=bpy_mod,
+            mesh_cache=mesh_cache,
         )
         bmin = auto_min if bounds_min is None else bounds_min
         bmax = auto_max if bounds_max is None else bounds_max
     else:
         bmin = bounds_min
         bmax = bounds_max
+
+    # Fail-closed guard for optional VOXEL remesh BEFORE evaluating/allocating modifier
+    vrs: float | None = None
+    if voxel_remesh_size is not None:
+        vrs = _as_positive_float(voxel_remesh_size, "voxel_remesh_size")
+        compute_grid_shape(bmin, bmax, vrs, max_voxels=max_voxels)
 
     field, origin, vs = evaluate_sdf_grid(
         norm_graph,
@@ -1466,6 +1612,7 @@ def sdf_to_blender_mesh(
         max_voxels=max_voxels,
         max_depth=max_depth,
         bpy_mod=bpy_mod,
+        mesh_cache=mesh_cache,
     )
     verts, quads = extract_surface_nets_mesh(field, origin, vs)
 
@@ -1474,6 +1621,11 @@ def sdf_to_blender_mesh(
             f"SDF graph produced an empty isosurface within bounds {list(bmin)}..{list(bmax)} "
             f"at voxel_size={vs}"
         )
+
+    if vrs is not None:
+        mesh_bmin = [float(x) for x in verts.min(axis=0)]
+        mesh_bmax = [float(x) for x in verts.max(axis=0)]
+        compute_grid_shape(mesh_bmin, mesh_bmax, vrs, max_voxels=max_voxels)
 
     mesh = bpy_mod.data.meshes.new(f"{name}_Mesh")
     mesh.from_pydata(verts.tolist(), [], quads.tolist())
@@ -1490,8 +1642,7 @@ def sdf_to_blender_mesh(
         mod.factor = 0.5
         mod.smooth_type = "SIMPLE"
 
-    if voxel_remesh_size is not None:
-        vrs = _as_positive_float(voxel_remesh_size, "voxel_remesh_size")
+    if vrs is not None:
         mod = obj.modifiers.new(name="SDF_VoxelRemesh", type="REMESH")
         mod.mode = "VOXEL"
         mod.voxel_size = vrs
@@ -1509,9 +1660,15 @@ def sdf_to_blender_mesh(
     if obj.modifiers:
         _bake_modifiers_via_depsgraph(obj, bpy_mod)
 
+    need_sdf_orient = bool(recalc_normals) or (vrs is not None) or (decimate_ratio is not None)
     is_watertight, non_manifold_edges = _recalc_normals_and_inspect_manifold(
         obj.data,
         recalc_normals=bool(recalc_normals),
+        sdf_graph=norm_graph,
+        sdf_eps=max(0.25 * vs, 1e-4),
+        verify_sdf_orientation=need_sdf_orient,
+        bpy_mod=bpy_mod,
+        mesh_cache=mesh_cache,
     )
 
     if auto_uv:
@@ -1558,6 +1715,7 @@ def remesh_objects_via_voxel_union(
     voxel_size: float,
     *,
     name: str = "VoxelUnion",
+    max_voxels: int = DEFAULT_MAX_VOXELS,
     smooth_iterations: int = 0,
     decimate_ratio: float | None = None,
     recalc_normals: bool = True,
@@ -1565,16 +1723,33 @@ def remesh_objects_via_voxel_union(
     collection: Any = None,
     bpy_mod: Any = None,
 ) -> dict[str, Any]:
-    """Merge arbitrary Blender MESH objects into one watertight mesh via Boolean Union + Voxel Remesh."""
+    """Merge arbitrary Blender MESH objects into one watertight mesh via bmesh merge + VOXEL Remesh."""
     t0 = time.perf_counter()
     if bpy_mod is None:
         import bpy as bpy_mod  # type: ignore
     import bmesh  # type: ignore
+    from mathutils import Vector  # type: ignore
 
     vs = _as_positive_float(voxel_size, "voxel_size")
     mesh_objs = [o for o in objs if o is not None and getattr(o, "type", None) == "MESH" and o.data is not None]
     if not mesh_objs:
         raise SDFValidationError("remesh_objects_via_voxel_union requires at least one MESH object")
+
+    # Fail-closed max_voxels guard against combined world-space AABB BEFORE allocating VOXEL remesh
+    world_corners: list[list[float]] = []
+    for src_obj in mesh_objs:
+        mw = src_obj.matrix_world
+        for corner in src_obj.bound_box:
+            wc = mw @ Vector(corner)
+            world_corners.append([float(wc.x), float(wc.y), float(wc.z)])
+    if world_corners:
+        wc_arr = np.array(world_corners, dtype=np.float32)
+        compute_grid_shape(
+            [float(x) for x in wc_arr.min(axis=0)],
+            [float(x) for x in wc_arr.max(axis=0)],
+            vs,
+            max_voxels=max_voxels,
+        )
 
     # Combine transformed copies of all input meshes into a single mesh data-block
     bm = bmesh.new()

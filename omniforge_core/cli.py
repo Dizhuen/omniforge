@@ -808,7 +808,7 @@ def cmd_sdf_build(
         smooth_iterations=int(spec_meta.get("smooth_iterations", 0)),
         voxel_remesh_size=spec_meta.get("voxel_remesh_size"),
         decimate_ratio=spec_meta.get("decimate_ratio"),
-        recalc_normals=bool(spec_meta.get("recalc_normals", True)),
+        recalc_normals=bool(spec_meta.get("recalc_normals", False)),
         shade_smooth=bool(spec_meta.get("shade_smooth", True)),
         auto_uv=bool(spec_meta.get("auto_uv", False)),
         bpy_mod=bpy,
