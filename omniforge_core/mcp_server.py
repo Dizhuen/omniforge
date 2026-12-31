@@ -275,6 +275,40 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["spec_json", "out_blend"],
         },
     },
+    {
+        "name": "omniforge_growth_build",
+        "description": "Generate a 3D Space Colonization branching curve/mesh from a declarative JSON spec, saving .blend and optional .glb.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_json": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "Growth spec JSON object, JSON string, or path to a JSON file",
+                },
+                "out_blend": {"type": "string", "description": "Output .blend file path"},
+                "in_blend": {"type": "string", "description": "Optional input .blend containing obstacle/surface meshes"},
+                "out_glb": {"type": "string", "description": "Optional output .glb file path"},
+            },
+            "required": ["spec_json", "out_blend"],
+        },
+    },
+    {
+        "name": "omniforge_scatter_build",
+        "description": "Scatter collection instances over MESH surfaces driven by scalar fields, saving .blend and optional .glb.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_json": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "Scatter spec JSON object, JSON string, or path to a JSON file",
+                },
+                "in_blend": {"type": "string", "description": "Input .blend containing surface meshes and instance collection"},
+                "out_blend": {"type": "string", "description": "Output .blend file path"},
+                "out_glb": {"type": "string", "description": "Optional output .glb file path"},
+            },
+            "required": ["spec_json", "in_blend", "out_blend"],
+        },
+    },
 ]
 
 
@@ -403,6 +437,20 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             name=arguments.get("name"),
             voxel_size=float(arguments["voxel_size"]) if arguments.get("voxel_size") is not None else None,
             max_voxels=int(arguments["max_voxels"]) if arguments.get("max_voxels") is not None else None,
+        )
+    if name == "omniforge_growth_build":
+        return cli.cmd_growth_build(
+            spec_json=arguments["spec_json"],
+            out_blend=arguments["out_blend"],
+            in_blend=arguments.get("in_blend"),
+            out_glb=arguments.get("out_glb"),
+        )
+    if name == "omniforge_scatter_build":
+        return cli.cmd_scatter_build(
+            spec_json=arguments["spec_json"],
+            in_blend=arguments["in_blend"],
+            out_blend=arguments["out_blend"],
+            out_glb=arguments.get("out_glb"),
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 

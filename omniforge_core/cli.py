@@ -833,6 +833,199 @@ def cmd_sdf_build(
     return report
 
 
+def _load_json_spec(spec_json: str | Path | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(spec_json, dict):
+        return spec_json
+    raw_str = str(spec_json)
+    p = Path(raw_str)
+    if p.is_file():
+        data = json.loads(p.read_text(encoding="utf-8"))
+    else:
+        data = json.loads(raw_str)
+    if not isinstance(data, dict):
+        raise ValueError("spec_json must be a JSON object")
+    return data
+
+
+def cmd_growth_build(
+    spec_json: str | Path | dict[str, Any],
+    out_blend: str | Path,
+    *,
+    in_blend: str | Path | None = None,
+    out_glb: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate a 3D Space Colonization branching curve/mesh from a JSON spec."""
+    import bpy  # type: ignore
+
+    from .compat.compat_53 import disable_auto_run_scripts, save_atomic_compressed_blend
+    from .geometry.growth import (
+        generate_space_colonization,
+        growth_to_blender_curve,
+        sample_points_in_volume,
+        sample_points_on_surface,
+    )
+
+    spec = _load_json_spec(spec_json)
+    disable_auto_run_scripts(bpy)
+    if in_blend is not None:
+        bpy.ops.wm.open_mainfile(filepath=str(Path(in_blend).resolve()), load_ui=False)
+    else:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def _resolve_objs(names: list[str] | None) -> list[Any]:
+        out = []
+        for nm in names or ():
+            obj = bpy.data.objects.get(str(nm))
+            if obj is None:
+                raise ValueError(f"Object {nm!r} not found in scene")
+            out.append(obj)
+        return out
+
+    if "attractors" in spec and spec["attractors"] is not None:
+        attractors = spec["attractors"]
+    elif "attractor_volume" in spec:
+        av = spec["attractor_volume"]
+        attractors = sample_points_in_volume(
+            av["bounds_min"],
+            av["bounds_max"],
+            int(av.get("count", 200)),
+            shape=str(av.get("shape", "box")),
+            seed=int(av.get("seed", spec.get("seed", 0))),
+        )
+    elif "attractor_surface" in spec:
+        asurf = spec["attractor_surface"]
+        s_objs = _resolve_objs(asurf.get("objects"))
+        attractors = sample_points_on_surface(
+            s_objs,
+            int(asurf.get("count", 200)),
+            offset=float(asurf.get("offset", 0.0)),
+            normal_z_min=float(asurf.get("normal_z_min", -1.0)),
+            seed=int(asurf.get("seed", spec.get("seed", 0))),
+        )
+    else:
+        raise ValueError("growth-build spec requires 'attractors', 'attractor_volume', or 'attractor_surface'")
+
+    roots = spec.get("roots")
+    if not roots:
+        raise ValueError("growth-build spec requires non-empty 'roots'")
+
+    obs_objs = _resolve_objs(spec.get("obstacle_objs"))
+    surf_objs = _resolve_objs(spec.get("surface_target_objs"))
+
+    res = generate_space_colonization(
+        attractors,
+        roots,
+        influence_radius=float(spec.get("influence_radius", 1.5)),
+        kill_radius=float(spec.get("kill_radius", 0.25)),
+        step_size=float(spec.get("step_size", 0.15)),
+        max_iterations=int(spec.get("max_iterations", 120)),
+        max_nodes=int(spec.get("max_nodes", 4000)),
+        obstacle_objs=obs_objs,
+        obstacle_clearance=float(spec.get("obstacle_clearance", 0.05)),
+        surface_target_objs=surf_objs,
+        surface_adhesion=float(spec.get("surface_adhesion", 0.0)),
+        tropism_vec=tuple(float(x) for x in spec.get("tropism_vec", (0.0, 0.0, 0.0))),
+        tropism_weight=float(spec.get("tropism_weight", 0.0)),
+        base_radius=float(spec.get("base_radius", 0.08)),
+        tip_radius=float(spec.get("tip_radius", 0.01)),
+        radius_exponent=float(spec.get("radius_exponent", 2.2)),
+        seed=int(spec.get("seed", 0)),
+    )
+
+    report = growth_to_blender_curve(
+        res,
+        name=str(spec.get("name", "SpaceColonizationGraph")),
+        bevel_resolution=int(spec.get("bevel_resolution", 4)),
+        convert_to_mesh=bool(spec.get("convert_to_mesh", False)),
+        bpy_mod=bpy,
+    )
+
+    saved_blend = save_atomic_compressed_blend(out_blend, bpy_mod=bpy)
+    report["out_blend"] = str(saved_blend)
+
+    if out_glb is not None:
+        glb_target = Path(out_glb).resolve()
+        glb_target.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(glb_target),
+            export_format="GLB",
+            use_selection=False,
+            use_visible=True,
+        )
+        if not glb_target.is_file() or glb_target.stat().st_size <= 0:
+            raise RuntimeError(f"GLB export failed or produced empty file: {glb_target}")
+        report["out_glb"] = str(glb_target)
+
+    return report
+
+
+def cmd_scatter_build(
+    spec_json: str | Path | dict[str, Any],
+    in_blend: str | Path,
+    out_blend: str | Path,
+    *,
+    out_glb: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run field-driven surface scatter on an input .blend scene and save .blend / optional .glb."""
+    import bpy  # type: ignore
+
+    from .compat.compat_53 import disable_auto_run_scripts, save_atomic_compressed_blend
+    from .geometry.scatter import SurfaceFieldFilter, scatter_instances_on_surface
+
+    spec = _load_json_spec(spec_json)
+    disable_auto_run_scripts(bpy)
+    bpy.ops.wm.open_mainfile(filepath=str(Path(in_blend).resolve()), load_ui=False)
+
+    surf_names = spec.get("surface_objs") or []
+    surf_objs = []
+    for nm in surf_names:
+        obj = bpy.data.objects.get(str(nm))
+        if obj is None:
+            raise ValueError(f"Surface object {nm!r} not found in {in_blend}")
+        surf_objs.append(obj)
+
+    inst_col_name = spec.get("instance_collection")
+    if not inst_col_name:
+        raise ValueError("scatter-build spec requires 'instance_collection'")
+
+    flt = SurfaceFieldFilter.from_dict(spec.get("field_filter"))
+    sr = spec.get("scale_range", (0.8, 1.2))
+    report = scatter_instances_on_surface(
+        surf_objs,
+        str(inst_col_name),
+        count=int(spec.get("count", 100)),
+        field_filter=flt,
+        min_spacing=float(spec.get("min_spacing", 0.0)),
+        scale_range=(float(sr[0]), float(sr[1])),
+        align_to_normal=float(spec.get("align_to_normal", 1.0)),
+        random_yaw=bool(spec.get("random_yaw", True)),
+        normal_offset=float(spec.get("normal_offset", 0.0)),
+        seed=int(spec.get("seed", 0)),
+        realize_instances=bool(spec.get("realize_instances", False)),
+        max_instances=int(spec.get("max_instances", 5000)),
+        name=str(spec.get("name", "FieldScatter")),
+        bpy_mod=bpy,
+    )
+
+    saved_blend = save_atomic_compressed_blend(out_blend, bpy_mod=bpy)
+    report["out_blend"] = str(saved_blend)
+
+    if out_glb is not None:
+        glb_target = Path(out_glb).resolve()
+        glb_target.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(glb_target),
+            export_format="GLB",
+            use_selection=False,
+            use_visible=True,
+        )
+        if not glb_target.is_file() or glb_target.stat().st_size <= 0:
+            raise RuntimeError(f"GLB export failed or produced empty file: {glb_target}")
+        report["out_glb"] = str(glb_target)
+
+    return report
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -967,6 +1160,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sdf.add_argument("--name", default=None)
     p_sdf.add_argument("--voxel-size", type=float, default=None)
     p_sdf.add_argument("--max-voxels", type=int, default=None)
+
+    p_growth = sub.add_parser("growth-build", help="Build a 3D Space Colonization curve/mesh from JSON spec")
+    p_growth.add_argument("--spec-json", required=True)
+    p_growth.add_argument("--out-blend", required=True)
+    p_growth.add_argument("--in-blend", default=None)
+    p_growth.add_argument("--out-glb", default=None)
+
+    p_scatter = sub.add_parser("scatter-build", help="Scatter instances over surface fields from JSON spec")
+    p_scatter.add_argument("--spec-json", required=True)
+    p_scatter.add_argument("--in-blend", required=True)
+    p_scatter.add_argument("--out-blend", required=True)
+    p_scatter.add_argument("--out-glb", default=None)
 
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
@@ -1107,6 +1312,20 @@ def main(argv: list[str] | None = None) -> int:
                 name=args.name,
                 voxel_size=args.voxel_size,
                 max_voxels=args.max_voxels,
+            )
+        elif args.command == "growth-build":
+            res = cmd_growth_build(
+                args.spec_json,
+                args.out_blend,
+                in_blend=args.in_blend,
+                out_glb=args.out_glb,
+            )
+        elif args.command == "scatter-build":
+            res = cmd_scatter_build(
+                args.spec_json,
+                args.in_blend,
+                args.out_blend,
+                out_glb=args.out_glb,
             )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
