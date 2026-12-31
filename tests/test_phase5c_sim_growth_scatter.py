@@ -573,3 +573,215 @@ def test_cli_and_mcp_growth_and_scatter_subprocess(tmp_path: Path) -> None:
     assert s_payload["ok"] is True
     assert s_payload["placed_count"] >= 10
     assert mcp_s_blend.is_file() and mcp_s_blend.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 5C Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_phase5c_audit_regressions_inline_json_glb_collider_offset_ao(tmp_path: Path) -> None:
+    # A) Soft-body collider cleanup: OmniForgeCollision modifier removed in finally when freeze_mesh=True
+    _reset_scene()
+    grid_mesh = bpy.data.meshes.new("RegSoftGrid_Mesh")
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_grid(bm, x_segments=6, y_segments=6, size=0.8)
+        bm.to_mesh(grid_mesh)
+    finally:
+        bm.free()
+    soft_obj = bpy.data.objects.new("RegSoftGrid", grid_mesh)
+    soft_obj.location = (0.0, 0.0, 1.0)
+    bpy.context.scene.collection.objects.link(soft_obj)
+    collider = _make_icosphere("RegCollider", radius=0.4, subdivisions=2, location=(0.0, 0.0, 0.0))
+    assert not any(m.type == "COLLISION" for m in collider.modifiers)
+
+    sb_res = simulate_soft_body_and_freeze(
+        soft_obj,
+        frame_start=1,
+        frame_end=10,
+        collision_objs=[collider],
+        freeze_mesh=True,
+        bpy_mod=bpy,
+    )
+    assert sb_res.frozen is True
+    assert not any(m.name == "OmniForgeCollision" for m in collider.modifiers)
+    assert not any(m.type == "COLLISION" for m in collider.modifiers)
+
+    # B) growth.py surface_offset=0.0 default decoupled from obstacle_clearance
+    _reset_scene()
+    sphere = _make_icosphere("RegSphere", radius=1.0, subdivisions=3)
+    surf_att = sample_points_on_surface([sphere], count=140, offset=0.0, seed=21)
+    res_surf = generate_space_colonization(
+        surf_att,
+        roots=[(0.0, 0.0, -1.0)],
+        influence_radius=1.2,
+        kill_radius=0.22,
+        step_size=0.14,
+        max_iterations=45,
+        max_nodes=500,
+        surface_target_objs=[sphere],
+        surface_adhesion=0.9,
+        obstacle_clearance=0.5,  # large obstacle clearance must NOT push surface adhesion out
+        seed=21,
+    )
+    assert res_surf.nodes.shape[0] > 10
+    mean_radial_err = float(np.mean(np.abs(np.linalg.norm(res_surf.nodes, axis=1) - 1.0)))
+    assert mean_radial_err < 0.12, f"surface_offset=0.0 was polluted by obstacle_clearance: err={mean_radial_err:.4f}"
+
+    # C) scatter.py ao_radius on small 0.15 m concave L-block (auto + explicit)
+    _reset_scene()
+    inst_col = bpy.data.collections.new("MiniInsts")
+    bpy.context.scene.collection.children.link(inst_col)
+    _make_cube("MiniProto", size=0.008, collection=inst_col)
+    mini_floor = _make_cube("MiniFloor", size=1.0, location=(0.075, 0.0, 0.0), scale=(0.15, 0.15, 0.01))
+    mini_wall = _make_cube("MiniWall", size=1.0, location=(0.0, 0.0, 0.075), scale=(0.01, 0.15, 0.15))
+
+    flt_auto = SurfaceFieldFilter(ao_max=0.75)
+    rep_auto = scatter_instances_on_surface(
+        [mini_floor, mini_wall],
+        inst_col,
+        count=20,
+        field_filter=flt_auto,
+        seed=3,
+        name="MiniAO_Auto",
+        bpy_mod=bpy,
+    )
+    assert rep_auto["ok"] is True
+    assert rep_auto["placed_count"] >= 8
+
+    flt_explicit = SurfaceFieldFilter.from_dict({"ao_max": 0.75, "ao_radius": 0.08})
+    assert flt_explicit.ao_radius == pytest.approx(0.08)
+    assert flt_explicit.to_dict()["ao_radius"] == pytest.approx(0.08)
+    rep_exp = scatter_instances_on_surface(
+        [mini_floor, mini_wall],
+        inst_col,
+        count=20,
+        field_filter=flt_explicit,
+        seed=3,
+        name="MiniAO_Explicit",
+        bpy_mod=bpy,
+    )
+    assert rep_exp["ok"] is True
+    assert rep_exp["placed_count"] >= 8
+    exp_pts = _vertex_coords(bpy.data.objects[rep_exp["host_object_name"]])
+    corner_d = np.sqrt(exp_pts[:, 0] ** 2 + exp_pts[:, 2] ** 2)
+    assert float(np.mean(corner_d)) < 0.09
+
+    # D) CLI growth-build & scatter-build with inline JSON > 350 bytes + round-trip GLB verification
+    _reset_scene()
+    _make_icosphere("BaseSurface", radius=1.0, subdivisions=3)
+    proto_col = bpy.data.collections.new("ScatterProtos")
+    bpy.context.scene.collection.children.link(proto_col)
+    _make_cube("ProtoBox", size=0.08, collection=proto_col)
+    in_blend = tmp_path / "reg_scatter_input.blend"
+    save_atomic_compressed_blend(in_blend, bpy_mod=bpy)
+
+    inline_growth = json.dumps(
+        {
+            "name": "Inline_Long_Growth_Object",
+            "roots": [[0.0, 0.0, 0.0]],
+            "attractor_volume": {
+                "bounds_min": [-1.0, -1.0, 0.5],
+                "bounds_max": [1.0, 1.0, 2.0],
+                "count": 100,
+                "shape": "ellipsoid",
+                "seed": 11,
+            },
+            "influence_radius": 1.6,
+            "kill_radius": 0.25,
+            "step_size": 0.16,
+            "max_iterations": 40,
+            "max_nodes": 500,
+            "obstacle_clearance": 0.05,
+            "surface_adhesion": 0.0,
+            "surface_offset": 0.0,
+            "convert_to_mesh": True,
+            "seed": 11,
+        }
+    )
+    assert len(inline_growth.encode("utf-8")) > 350
+
+    g_blend = tmp_path / "inline_growth.blend"
+    g_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "omniforge_core.cli",
+            "growth-build",
+            "--spec-json",
+            inline_growth,
+            "--out-blend",
+            str(g_blend),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert g_proc.returncode == 0, f"Inline growth-build failed: {g_proc.stderr}\n{g_proc.stdout}"
+    assert json.loads(g_proc.stdout)["ok"] is True
+
+    inline_scatter = json.dumps(
+        {
+            "name": "Inline_Long_Scatter_Host",
+            "surface_objs": ["BaseSurface"],
+            "instance_collection": "ScatterProtos",
+            "count": 20,
+            "min_spacing": 0.12,
+            "scale_range": [0.85, 1.15],
+            "align_to_normal": 1.0,
+            "random_yaw": True,
+            "normal_offset": 0.0,
+            "realize_instances": False,
+            "max_instances": 1000,
+            "field_filter": {
+                "normal_dir": [0.0, 0.0, 1.0],
+                "min_normal_dot": 0.5,
+                "max_normal_dot": 1.0,
+                "noise_scale": 0.0,
+                "noise_threshold": 0.0,
+                "noise_seed": 0,
+            },
+            "seed": 17,
+        }
+    )
+    assert len(inline_scatter.encode("utf-8")) > 350
+
+    s_blend = tmp_path / "cli_scatter_inline.blend"
+    s_glb = tmp_path / "cli_scatter.glb"
+    s_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "omniforge_core.cli",
+            "scatter-build",
+            "--spec-json",
+            inline_scatter,
+            "--in-blend",
+            str(in_blend),
+            "--out-blend",
+            str(s_blend),
+            "--out-glb",
+            str(s_glb),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert s_proc.returncode == 0, f"Inline scatter-build failed: {s_proc.stderr}\n{s_proc.stdout}"
+    s_rep = json.loads(s_proc.stdout)
+    assert s_rep["ok"] is True
+    assert s_rep["evaluated_verts"] > 0
+    assert s_glb.is_file() and s_glb.stat().st_size > 0
+
+    # Round-trip import cli_scatter.glb into a clean scene and verify host_obj mesh is present
+    _reset_scene()
+    bpy.ops.import_scene.gltf(filepath=str(s_glb))
+    imported_host = bpy.data.objects.get(s_rep["host_object_name"])
+    assert imported_host is not None, (
+        f"Expected {s_rep['host_object_name']!r} in imported GLB, found {[o.name for o in bpy.data.objects]}"
+    )
+    assert imported_host.type == "MESH"
+    assert len(imported_host.data.vertices) >= s_rep["evaluated_verts"]

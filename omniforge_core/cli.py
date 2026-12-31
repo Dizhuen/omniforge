@@ -615,12 +615,21 @@ def cmd_director_init(
     """Register and validate a SceneBlueprint JSON in a SceneDirector workspace."""
     from .director import SceneBlueprint, SceneDirector, load_blueprint
 
-    bp_path = Path(blueprint_json)
-    if bp_path.is_file():
-        bp = load_blueprint(bp_path)
-    else:
-        raw = json.loads(str(blueprint_json))
+    raw_str = str(blueprint_json)
+    if raw_str.lstrip().startswith(("{", "[")):
+        raw = json.loads(raw_str)
         bp = SceneBlueprint.from_dict(raw)
+    else:
+        bp_path = Path(raw_str)
+        try:
+            is_file = bp_path.is_file()
+        except OSError:
+            is_file = False
+        if is_file:
+            bp = load_blueprint(bp_path)
+        else:
+            raw = json.loads(raw_str)
+            bp = SceneBlueprint.from_dict(raw)
     director = SceneDirector(workspace, repo_root=repo_root, resume=True)
     return director.register_blueprint(bp)
 
@@ -773,18 +782,7 @@ def cmd_sdf_build(
     from .compat.compat_53 import save_atomic_compressed_blend
     from .geometry.sdf_engine import DEFAULT_MAX_VOXELS, sdf_to_blender_mesh
 
-    if isinstance(spec_json, dict):
-        spec = dict(spec_json)
-    else:
-        raw_str = str(spec_json)
-        p = Path(raw_str)
-        if p.is_file():
-            spec = json.loads(p.read_text(encoding="utf-8"))
-        else:
-            spec = json.loads(raw_str)
-
-    if not isinstance(spec, dict):
-        raise ValueError("SDF spec must be a JSON object")
+    spec = dict(_load_json_spec(spec_json))
 
     if "graph" in spec:
         graph = spec["graph"]
@@ -833,15 +831,24 @@ def cmd_sdf_build(
     return report
 
 
-def _load_json_spec(spec_json: str | Path | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(spec_json, dict):
-        return spec_json
-    raw_str = str(spec_json)
+def _load_json_value(raw_json: str | Path | dict[str, Any] | list[Any]) -> Any:
+    if isinstance(raw_json, (dict, list)):
+        return raw_json
+    raw_str = str(raw_json)
+    if raw_str.lstrip().startswith(("{", "[")):
+        return json.loads(raw_str)
     p = Path(raw_str)
-    if p.is_file():
-        data = json.loads(p.read_text(encoding="utf-8"))
-    else:
-        data = json.loads(raw_str)
+    try:
+        is_file = p.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
+        return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(raw_str)
+
+
+def _load_json_spec(spec_json: str | Path | dict[str, Any]) -> dict[str, Any]:
+    data = _load_json_value(spec_json)
     if not isinstance(data, dict):
         raise ValueError("spec_json must be a JSON object")
     return data
@@ -924,6 +931,7 @@ def cmd_growth_build(
         obstacle_clearance=float(spec.get("obstacle_clearance", 0.05)),
         surface_target_objs=surf_objs,
         surface_adhesion=float(spec.get("surface_adhesion", 0.0)),
+        surface_offset=float(spec.get("surface_offset", 0.0)),
         tropism_vec=tuple(float(x) for x in spec.get("tropism_vec", (0.0, 0.0, 0.0))),
         tropism_weight=float(spec.get("tropism_weight", 0.0)),
         base_radius=float(spec.get("base_radius", 0.08)),
@@ -1013,12 +1021,77 @@ def cmd_scatter_build(
     if out_glb is not None:
         glb_target = Path(out_glb).resolve()
         glb_target.parent.mkdir(parents=True, exist_ok=True)
-        bpy.ops.export_scene.gltf(
-            filepath=str(glb_target),
-            export_format="GLB",
-            use_selection=False,
-            use_visible=True,
-        )
+        host_obj = bpy.data.objects.get(report["host_object_name"])
+        orig_host_name = host_obj.name if host_obj is not None else None
+        tmp_obj = None
+        tmp_mesh = None
+        added_realize_node = None
+        orig_out_socket = None
+        prev_hide_viewport = False
+        prev_hide_render = False
+        try:
+            if host_obj is not None:
+                gn_mod = next((m for m in host_obj.modifiers if m.type == "NODES" and m.node_group is not None), None)
+                if gn_mod is not None and not report.get("realize_instances", False):
+                    ng = gn_mod.node_group
+                    n_out = next((n for n in ng.nodes if n.type == "GROUP_OUTPUT"), None)
+                    if n_out is not None and n_out.inputs and n_out.inputs[0].is_linked:
+                        orig_link = n_out.inputs[0].links[0]
+                        orig_out_socket = orig_link.from_socket
+                        ng.links.remove(orig_link)
+                        added_realize_node = ng.nodes.new("GeometryNodeRealizeInstances")
+                        ng.links.new(orig_out_socket, added_realize_node.inputs["Geometry"])
+                        ng.links.new(added_realize_node.outputs["Geometry"], n_out.inputs[0])
+                        if getattr(bpy.context, "view_layer", None) is not None:
+                            bpy.context.view_layer.update()
+
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                eval_host = host_obj.evaluated_get(depsgraph)
+                tmp_mesh = bpy.data.meshes.new_from_object(
+                    eval_host,
+                    preserve_all_data_layers=True,
+                    depsgraph=depsgraph,
+                )
+                tmp_mesh.name = f"{orig_host_name}_GLBExport_Mesh"
+                host_obj.name = f"{orig_host_name}__src_tmp"
+                tmp_obj = bpy.data.objects.new(str(orig_host_name), tmp_mesh)
+                tmp_obj.matrix_world = host_obj.matrix_world.copy()
+                bpy.context.scene.collection.objects.link(tmp_obj)
+                prev_hide_viewport = bool(host_obj.hide_viewport)
+                prev_hide_render = bool(host_obj.hide_render)
+                host_obj.hide_viewport = True
+                host_obj.hide_render = True
+                if getattr(bpy.context, "view_layer", None) is not None:
+                    bpy.context.view_layer.update()
+
+            bpy.ops.export_scene.gltf(
+                filepath=str(glb_target),
+                export_format="GLB",
+                export_apply=True,
+                use_selection=False,
+                use_visible=True,
+            )
+        finally:
+            if tmp_obj is not None:
+                bpy.data.objects.remove(tmp_obj, do_unlink=True)
+            if tmp_mesh is not None and tmp_mesh.users == 0:
+                bpy.data.meshes.remove(tmp_mesh)
+            if host_obj is not None:
+                host_obj.hide_viewport = prev_hide_viewport
+                host_obj.hide_render = prev_hide_render
+                if orig_host_name is not None:
+                    host_obj.name = orig_host_name
+                if added_realize_node is not None and orig_out_socket is not None:
+                    gn_mod = next((m for m in host_obj.modifiers if m.type == "NODES" and m.node_group is not None), None)
+                    if gn_mod is not None:
+                        ng = gn_mod.node_group
+                        n_out = next((n for n in ng.nodes if n.type == "GROUP_OUTPUT"), None)
+                        ng.nodes.remove(added_realize_node)
+                        if n_out is not None and n_out.inputs:
+                            ng.links.new(orig_out_socket, n_out.inputs[0])
+            if getattr(bpy.context, "view_layer", None) is not None:
+                bpy.context.view_layer.update()
+
         if not glb_target.is_file() or glb_target.stat().st_size <= 0:
             raise RuntimeError(f"GLB export failed or produced empty file: {glb_target}")
         report["out_glb"] = str(glb_target)
@@ -1223,8 +1296,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run-batch":
             base_params = None
             if args.base_params_json:
-                bp_path = Path(args.base_params_json)
-                base_params = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.is_file() else json.loads(args.base_params_json)
+                base_params = _load_json_spec(args.base_params_json)
             res = cmd_run_batch(
                 args.workspace,
                 args.cartridge,
@@ -1290,12 +1362,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "ext-smoke":
             op_kwargs = None
             if args.operator_kwargs_json:
-                kw_path = Path(args.operator_kwargs_json)
-                op_kwargs = (
-                    json.loads(kw_path.read_text(encoding="utf-8"))
-                    if kw_path.is_file()
-                    else json.loads(args.operator_kwargs_json)
-                )
+                op_kwargs = _load_json_spec(args.operator_kwargs_json)
             res = cmd_ext_smoke(
                 args.zip,
                 args.workspace,

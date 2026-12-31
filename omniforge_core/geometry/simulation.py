@@ -274,11 +274,13 @@ def simulate_soft_body_and_freeze(
     prev_start = int(scene.frame_start)
     prev_end = int(scene.frame_end)
 
+    added_colliders: list[tuple[Any, Any]] = []
     for col_obj in collision_objs or ():
         if col_obj is None or getattr(col_obj, "type", None) != "MESH":
             continue
         if not any(m.type == "COLLISION" for m in col_obj.modifiers):
-            col_obj.modifiers.new(name="OmniForgeCollision", type="COLLISION")
+            cmod = col_obj.modifiers.new(name="OmniForgeCollision", type="COLLISION")
+            added_colliders.append((col_obj, cmod))
 
     sb_mod = next((m for m in obj.modifiers if m.type == "SOFT_BODY"), None)
     if sb_mod is None:
@@ -337,6 +339,10 @@ def simulate_soft_body_and_freeze(
                 bpy_mod.data.meshes.remove(old_mesh)
             frozen = True
     finally:
+        if freeze_mesh:
+            for col_obj, cmod in added_colliders:
+                if cmod is not None and cmod.name in col_obj.modifiers:
+                    col_obj.modifiers.remove(cmod)
         scene.frame_start = prev_start
         scene.frame_end = prev_end
         scene.frame_set(prev_frame)

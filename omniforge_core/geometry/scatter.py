@@ -24,6 +24,7 @@ class SurfaceFieldFilter:
     curvature_max: float | None = None
     ao_max: float | None = None
     ao_min: float | None = None
+    ao_radius: float | None = None
     proximity_objs: tuple[str, ...] = ()
     proximity_min: float | None = None
     proximity_max: float | None = None
@@ -42,6 +43,7 @@ class SurfaceFieldFilter:
             "curvature_max": self.curvature_max,
             "ao_max": self.ao_max,
             "ao_min": self.ao_min,
+            "ao_radius": self.ao_radius,
             "proximity_objs": list(self.proximity_objs),
             "proximity_min": self.proximity_min,
             "proximity_max": self.proximity_max,
@@ -68,6 +70,7 @@ class SurfaceFieldFilter:
             curvature_max=None if data.get("curvature_max") is None else float(data["curvature_max"]),
             ao_max=None if data.get("ao_max") is None else float(data["ao_max"]),
             ao_min=None if data.get("ao_min") is None else float(data["ao_min"]),
+            ao_radius=None if data.get("ao_radius") is None else float(data["ao_radius"]),
             proximity_objs=tuple(str(x) for x in prox),
             proximity_min=None if data.get("proximity_min") is None else float(data["proximity_min"]),
             proximity_max=None if data.get("proximity_max") is None else float(data["proximity_max"]),
@@ -193,7 +196,7 @@ def _compute_ao_values(
     n_pts = pts.shape[0]
     ao = np.empty(n_pts, dtype=np.float32)
     inv_rays = 1.0 / float(num_rays)
-    eps = 1e-3
+    eps = min(1e-3, max(1e-5, 0.01 * float(ao_radius)))
 
     for i in range(n_pts):
         nx, ny, nz = float(normals[i, 0]), float(normals[i, 1]), float(normals[i, 2])
@@ -426,10 +429,15 @@ def scatter_instances_on_surface(
     surf_bvh = BVHTree.FromPolygons(bvh_verts, bvh_tris, all_triangles=True) if need_ao else None
     prox_bvh = _build_proximity_bvh(flt.proximity_objs, bpy_mod) if need_prox else None
 
-    # Estimate AO ray radius from surface AABB diagonal
-    all_v_arr = np.asarray(bvh_verts, dtype=np.float32)
-    diag = float(np.linalg.norm(all_v_arr.max(axis=0) - all_v_arr.min(axis=0)))
-    ao_radius = max(0.5, min(5.0, 0.45 * diag))
+    # Estimate AO ray radius from surface AABB diagonal (or use explicit override)
+    if flt.ao_radius is not None:
+        ao_radius = float(flt.ao_radius)
+        if ao_radius <= 0.0:
+            raise ValueError(f"ao_radius must be > 0, got {flt.ao_radius!r}")
+    else:
+        all_v_arr = np.asarray(bvh_verts, dtype=np.float32)
+        diag = float(np.linalg.norm(all_v_arr.max(axis=0) - all_v_arr.min(axis=0)))
+        ao_radius = max(0.02, min(5.0, 0.45 * diag))
 
     ndir = np.asarray(flt.normal_dir, dtype=np.float32)
     nd_len = float(np.linalg.norm(ndir))

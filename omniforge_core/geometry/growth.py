@@ -323,6 +323,7 @@ def generate_space_colonization(
     obstacle_clearance: float = 0.05,
     surface_target_objs: Iterable[Any] = (),
     surface_adhesion: float = 0.0,
+    surface_offset: float = 0.0,
     tropism_vec: tuple[float, float, float] = (0.0, 0.0, 0.0),
     tropism_weight: float = 0.0,
     base_radius: float = 0.08,
@@ -350,6 +351,7 @@ def generate_space_colonization(
 
     adhesion = max(0.0, min(1.0, float(surface_adhesion)))
     clearance = max(0.0, float(obstacle_clearance))
+    surf_offset = float(surface_offset)
     trop = np.asarray(tropism_vec, dtype=np.float64)
     if trop.shape != (3,):
         raise ValueError("tropism_vec must be a 3-element sequence")
@@ -475,7 +477,7 @@ def generate_space_colonization(
                         n_np = (n_np / nl) if nl > 1e-8 else np.zeros(3, dtype=np.float64)
                     else:
                         n_np = np.zeros(3, dtype=np.float64)
-                    target_pt = loc_np + n_np * clearance
+                    target_pt = loc_np + n_np * surf_offset
                     cand = (1.0 - adhesion) * cand + adhesion * target_pt
 
             # Prevent near-duplicate oscillation
