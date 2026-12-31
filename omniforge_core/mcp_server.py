@@ -256,6 +256,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["zip_path", "workspace"],
         },
     },
+    {
+        "name": "omniforge_sdf_build",
+        "description": "Build a watertight Blender 5.3.1 mesh from a declarative volumetric SDF CSG JSON spec, saving .blend and optional .glb.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_json": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "SDF spec JSON object, JSON string, or path to a JSON file",
+                },
+                "out_blend": {"type": "string", "description": "Output .blend file path"},
+                "out_glb": {"type": "string", "description": "Optional output .glb file path"},
+                "name": {"type": "string", "description": "Optional object name override"},
+                "voxel_size": {"type": "number", "description": "Optional voxel size override"},
+                "max_voxels": {"type": "integer", "description": "Optional max_voxels memory guard override"},
+            },
+            "required": ["spec_json", "out_blend"],
+        },
+    },
 ]
 
 
@@ -375,6 +394,15 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             operator_kwargs=arguments.get("operator_kwargs"),
             auto_patch_53=bool(arguments.get("auto_patch_53", True)),
             timeout_sec=float(arguments.get("timeout_sec", 30.0)),
+        )
+    if name == "omniforge_sdf_build":
+        return cli.cmd_sdf_build(
+            spec_json=arguments["spec_json"],
+            out_blend=arguments["out_blend"],
+            out_glb=arguments.get("out_glb"),
+            name=arguments.get("name"),
+            voxel_size=float(arguments["voxel_size"]) if arguments.get("voxel_size") is not None else None,
+            max_voxels=int(arguments["max_voxels"]) if arguments.get("max_voxels") is not None else None,
         )
     raise KeyError(f"Unknown MCP tool: {name!r}")
 

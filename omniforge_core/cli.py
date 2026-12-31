@@ -758,6 +758,81 @@ def cmd_ext_smoke(
     }
 
 
+
+def cmd_sdf_build(
+    spec_json: str | Path | dict[str, Any],
+    out_blend: str | Path,
+    *,
+    out_glb: str | Path | None = None,
+    name: str | None = None,
+    voxel_size: float | None = None,
+    max_voxels: int | None = None,
+) -> dict[str, Any]:
+    """Build a watertight Blender 5.3.1 mesh from a declarative SDF CSG JSON spec."""
+    import bpy  # type: ignore
+    from .compat.compat_53 import save_atomic_compressed_blend
+    from .geometry.sdf_engine import DEFAULT_MAX_VOXELS, sdf_to_blender_mesh
+
+    if isinstance(spec_json, dict):
+        spec = dict(spec_json)
+    else:
+        raw_str = str(spec_json)
+        p = Path(raw_str)
+        if p.is_file():
+            spec = json.loads(p.read_text(encoding="utf-8"))
+        else:
+            spec = json.loads(raw_str)
+
+    if not isinstance(spec, dict):
+        raise ValueError("SDF spec must be a JSON object")
+
+    if "graph" in spec:
+        graph = spec["graph"]
+        spec_meta = spec
+    else:
+        graph = spec
+        spec_meta = {}
+
+    obj_name = name or str(spec_meta.get("name", "SDFMesh"))
+    vs = float(voxel_size) if voxel_size is not None else float(spec_meta.get("voxel_size", 0.05))
+    mv = int(max_voxels) if max_voxels is not None else int(spec_meta.get("max_voxels", DEFAULT_MAX_VOXELS))
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    report = sdf_to_blender_mesh(
+        graph,
+        name=obj_name,
+        bounds_min=spec_meta.get("bounds_min"),
+        bounds_max=spec_meta.get("bounds_max"),
+        voxel_size=vs,
+        max_voxels=mv,
+        smooth_iterations=int(spec_meta.get("smooth_iterations", 0)),
+        voxel_remesh_size=spec_meta.get("voxel_remesh_size"),
+        decimate_ratio=spec_meta.get("decimate_ratio"),
+        recalc_normals=bool(spec_meta.get("recalc_normals", True)),
+        shade_smooth=bool(spec_meta.get("shade_smooth", True)),
+        auto_uv=bool(spec_meta.get("auto_uv", False)),
+        bpy_mod=bpy,
+    )
+
+    saved_blend = save_atomic_compressed_blend(out_blend, bpy_mod=bpy)
+    report["out_blend"] = str(saved_blend)
+
+    if out_glb is not None:
+        glb_target = Path(out_glb).resolve()
+        glb_target.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(glb_target),
+            export_format="GLB",
+            use_selection=False,
+            use_visible=True,
+        )
+        if not glb_target.is_file() or glb_target.stat().st_size <= 0:
+            raise RuntimeError(f"GLB export failed or produced empty file: {glb_target}")
+        report["out_glb"] = str(glb_target)
+
+    return report
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -884,6 +959,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_esmoke.add_argument("--operator-kwargs-json", default=None)
     p_esmoke.add_argument("--no-auto-patch-53", action="store_true")
     p_esmoke.add_argument("--timeout-sec", type=float, default=30.0)
+
+    p_sdf = sub.add_parser("sdf-build", help="Build a mesh from a declarative volumetric SDF CSG JSON spec")
+    p_sdf.add_argument("--spec-json", required=True)
+    p_sdf.add_argument("--out-blend", required=True)
+    p_sdf.add_argument("--out-glb", default=None)
+    p_sdf.add_argument("--name", default=None)
+    p_sdf.add_argument("--voxel-size", type=float, default=None)
+    p_sdf.add_argument("--max-voxels", type=int, default=None)
 
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
@@ -1015,6 +1098,15 @@ def main(argv: list[str] | None = None) -> int:
                 operator_kwargs=op_kwargs,
                 auto_patch_53=not bool(args.no_auto_patch_53),
                 timeout_sec=args.timeout_sec,
+            )
+        elif args.command == "sdf-build":
+            res = cmd_sdf_build(
+                args.spec_json,
+                args.out_blend,
+                out_glb=args.out_glb,
+                name=args.name,
+                voxel_size=args.voxel_size,
+                max_voxels=args.max_voxels,
             )
         elif args.command == "build-extension":
             res = cmd_build_extension(args.out, repo_root=args.repo_root)
