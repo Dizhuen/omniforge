@@ -9,6 +9,14 @@ from .growth import (
     sample_points_in_volume,
     sample_points_on_surface,
 )
+from .reconstruct import (
+    DEFAULT_MAX_RELIEF_CELLS,
+    OrthoSilhouetteView,
+    compute_2d_mask_sdf,
+    project_relief_onto_mesh,
+    reconstruct_heightfield_relief,
+    reconstruct_visual_hull,
+)
 from .scatter import (
     SurfaceFieldFilter,
     scatter_instances_on_surface,
@@ -37,13 +45,16 @@ from .simulation import (
 
 __all__ = [
     "DEFAULT_MAX_DEPTH",
+    "DEFAULT_MAX_RELIEF_CELLS",
     "DEFAULT_MAX_VOXELS",
+    "OrthoSilhouetteView",
     "RigidBodySimResult",
     "SDFMemoryGuardError",
     "SDFValidationError",
     "SoftBodySimResult",
     "SpaceColonizationResult",
     "SurfaceFieldFilter",
+    "compute_2d_mask_sdf",
     "compute_grid_shape",
     "estimate_sdf_bounds",
     "evaluate_sdf_grid",
@@ -52,6 +63,9 @@ __all__ = [
     "generate_space_colonization",
     "growth_to_blender_curve",
     "probe_blender_53_volume_nodes",
+    "project_relief_onto_mesh",
+    "reconstruct_heightfield_relief",
+    "reconstruct_visual_hull",
     "remesh_objects_via_voxel_union",
     "sample_points_in_volume",
     "sample_points_on_surface",

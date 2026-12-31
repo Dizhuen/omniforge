@@ -309,6 +309,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["spec_json", "in_blend", "out_blend"],
         },
     },
+    {
+        "name": "omniforge_reconstruct_hull",
+        "description": "Reconstruct a watertight 3D mesh from >=2 orthographic 2D silhouette views via Visual Hull SDF carving.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_json": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "Visual Hull spec JSON object, JSON string, or path to a JSON file",
+                },
+                "out_blend": {"type": "string", "description": "Output .blend file path"},
+                "out_glb": {"type": "string", "description": "Optional output .glb file path"},
+            },
+            "required": ["spec_json", "out_blend"],
+        },
+    },
+    {
+        "name": "omniforge_reconstruct_relief",
+        "description": "Reconstruct a strictly watertight manifold 3D heightfield relief mesh from a 2D depth/height image.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_json": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "Heightfield relief spec JSON object, JSON string, or path to a JSON file",
+                },
+                "out_blend": {"type": "string", "description": "Output .blend file path"},
+                "out_glb": {"type": "string", "description": "Optional output .glb file path"},
+            },
+            "required": ["spec_json", "out_blend"],
+        },
+    },
 ]
 
 
@@ -449,6 +481,18 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return cli.cmd_scatter_build(
             spec_json=arguments["spec_json"],
             in_blend=arguments["in_blend"],
+            out_blend=arguments["out_blend"],
+            out_glb=arguments.get("out_glb"),
+        )
+    if name == "omniforge_reconstruct_hull":
+        return cli.cmd_reconstruct_hull(
+            spec_json=arguments["spec_json"],
+            out_blend=arguments["out_blend"],
+            out_glb=arguments.get("out_glb"),
+        )
+    if name == "omniforge_reconstruct_relief":
+        return cli.cmd_reconstruct_relief(
+            spec_json=arguments["spec_json"],
             out_blend=arguments["out_blend"],
             out_glb=arguments.get("out_glb"),
         )

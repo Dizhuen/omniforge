@@ -1099,6 +1099,131 @@ def cmd_scatter_build(
     return report
 
 
+def cmd_reconstruct_hull(
+    spec_json: str | Path | dict[str, Any],
+    out_blend: str | Path,
+    *,
+    out_glb: str | Path | None = None,
+) -> dict[str, Any]:
+    """Reconstruct a watertight 3D mesh from multi-view 2D silhouettes (Visual Hull SDF carving)."""
+    import bpy  # type: ignore
+
+    from .compat.compat_53 import disable_auto_run_scripts, save_atomic_compressed_blend
+    from .geometry.reconstruct import project_relief_onto_mesh, reconstruct_visual_hull
+    from .geometry.sdf_engine import DEFAULT_MAX_VOXELS
+
+    spec = _load_json_spec(spec_json)
+    views = spec.get("views")
+    if not isinstance(views, list) or len(views) < 2:
+        raise ValueError("reconstruct-hull spec requires a 'views' list with at least 2 entries")
+
+    disable_auto_run_scripts(bpy)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    report = reconstruct_visual_hull(
+        views,
+        name=str(spec.get("name", "VisualHull")),
+        target_size_xyz=spec.get("target_size_xyz"),
+        target_height_m=float(spec.get("target_height_m", 1.0)),
+        voxel_size=float(spec.get("voxel_size", 0.025)),
+        max_voxels=int(spec.get("max_voxels", DEFAULT_MAX_VOXELS)),
+        auto_align=bool(spec.get("auto_align", True)),
+        smooth_iterations=int(spec.get("smooth_iterations", 1)),
+        decimate_ratio=None if spec.get("decimate_ratio") is None else float(spec["decimate_ratio"]),
+        bpy_mod=bpy,
+    )
+
+    if spec.get("relief_maps"):
+        obj = bpy.data.objects.get(report["object_name"])
+        if obj is not None:
+            proj_rep = project_relief_onto_mesh(
+                obj,
+                spec["relief_maps"],
+                strength_m=float(spec.get("relief_strength_m", 0.04)),
+                mid_level=float(spec.get("relief_mid_level", 0.5)),
+                bpy_mod=bpy,
+            )
+            report["relief_projection"] = proj_rep
+
+    saved_blend = save_atomic_compressed_blend(out_blend, bpy_mod=bpy)
+    report["out_blend"] = str(saved_blend)
+
+    if out_glb is not None:
+        glb_target = Path(out_glb).resolve()
+        glb_target.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(glb_target),
+            export_format="GLB",
+            export_apply=True,
+            use_selection=False,
+            use_visible=True,
+        )
+        if not glb_target.is_file() or glb_target.stat().st_size <= 0:
+            raise RuntimeError(f"GLB export failed or produced empty file: {glb_target}")
+        report["out_glb"] = str(glb_target)
+
+    return report
+
+
+def cmd_reconstruct_relief(
+    spec_json: str | Path | dict[str, Any],
+    out_blend: str | Path,
+    *,
+    out_glb: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a watertight manifold 3D heightfield relief mesh from a 2D height/depth image."""
+    import bpy  # type: ignore
+
+    from .compat.compat_53 import disable_auto_run_scripts, save_atomic_compressed_blend
+    from .geometry.reconstruct import DEFAULT_MAX_RELIEF_CELLS, reconstruct_heightfield_relief
+
+    spec = _load_json_spec(spec_json)
+    if "height_image_path" not in spec:
+        raise ValueError("reconstruct-relief spec requires 'height_image_path'")
+
+    disable_auto_run_scripts(bpy)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    sr = spec.get("sample_resolution", (128, 128))
+    report = reconstruct_heightfield_relief(
+        spec["height_image_path"],
+        name=str(spec.get("name", "HeightfieldRelief")),
+        width_m=float(spec.get("width_m", 1.0)),
+        height_m=None if spec.get("height_m") is None else float(spec["height_m"]),
+        relief_depth_m=float(spec.get("relief_depth_m", 0.08)),
+        base_thickness_m=float(spec.get("base_thickness_m", 0.02)),
+        double_sided=bool(spec.get("double_sided", False)),
+        alpha_mask_path=spec.get("alpha_mask_path"),
+        alpha_threshold=float(spec.get("alpha_threshold", 0.5)),
+        sample_resolution=(int(sr[0]), int(sr[1])),
+        max_grid_cells=int(spec.get("max_grid_cells", DEFAULT_MAX_RELIEF_CELLS)),
+        normalize_height=bool(spec.get("normalize_height", True)),
+        invert_height=bool(spec.get("invert_height", False)),
+        smooth_passes=int(spec.get("smooth_passes", 0)),
+        orientation=str(spec.get("orientation", "XY")),
+        bpy_mod=bpy,
+    )
+
+    saved_blend = save_atomic_compressed_blend(out_blend, bpy_mod=bpy)
+    report["out_blend"] = str(saved_blend)
+
+    if out_glb is not None:
+        glb_target = Path(out_glb).resolve()
+        glb_target.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(glb_target),
+            export_format="GLB",
+            export_apply=True,
+            use_selection=False,
+            use_visible=True,
+        )
+        if not glb_target.is_file() or glb_target.stat().st_size <= 0:
+            raise RuntimeError(f"GLB export failed or produced empty file: {glb_target}")
+        report["out_glb"] = str(glb_target)
+
+    return report
+
+
 def cmd_build_extension(
     out_zip: str | Path,
     *,
@@ -1246,6 +1371,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scatter.add_argument("--out-blend", required=True)
     p_scatter.add_argument("--out-glb", default=None)
 
+    p_rhull = sub.add_parser("reconstruct-hull", help="Reconstruct a watertight 3D mesh from multi-view 2D silhouettes")
+    p_rhull.add_argument("--spec-json", required=True)
+    p_rhull.add_argument("--out-blend", required=True)
+    p_rhull.add_argument("--out-glb", default=None)
+
+    p_rrel = sub.add_parser("reconstruct-relief", help="Reconstruct a watertight 3D relief mesh from a 2D heightmap")
+    p_rrel.add_argument("--spec-json", required=True)
+    p_rrel.add_argument("--out-blend", required=True)
+    p_rrel.add_argument("--out-glb", default=None)
+
     p_ext = sub.add_parser("build-extension", help="Build and validate Blender Extension .zip")
     p_ext.add_argument("--out", required=True)
     p_ext.add_argument("--repo-root", default=None)
@@ -1391,6 +1526,18 @@ def main(argv: list[str] | None = None) -> int:
             res = cmd_scatter_build(
                 args.spec_json,
                 args.in_blend,
+                args.out_blend,
+                out_glb=args.out_glb,
+            )
+        elif args.command == "reconstruct-hull":
+            res = cmd_reconstruct_hull(
+                args.spec_json,
+                args.out_blend,
+                out_glb=args.out_glb,
+            )
+        elif args.command == "reconstruct-relief":
+            res = cmd_reconstruct_relief(
+                args.spec_json,
                 args.out_blend,
                 out_glb=args.out_glb,
             )
